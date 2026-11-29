@@ -12,11 +12,11 @@ mod metrics;
 use chrono::Local;
 use prometheus::{Encoder, TextEncoder};
 use serde::Deserialize;
-use serde_json::{Value, from_str};
+use serde_json::Value;
 use tokio::{
     fs::OpenOptions,
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter},
-    net::{TcpListener, UnixListener},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter},
+    net::{TcpListener, TcpStream, UnixListener},
     sync::{mpsc, oneshot},
 };
 
@@ -201,24 +201,41 @@ async fn serve_metrics(addr: &str) -> Result<(), Box<dyn Error>> {
     println!("[Rust Metrics] Listening on http://{}/metrics", addr);
 
     loop {
-        let (mut stream, _) = listener.accept().await?;
-        let metric_families = prometheus::gather();
-        let mut body = Vec::new();
-        let encoder = TextEncoder::new();
-
-        if let Err(e) = encoder.encode(&metric_families, &mut body) {
-            eprintln!("[Rust Metrics Error] Failed to encode metrics: {}", e);
-            continue;
-        }
-
-        let headers = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            encoder.format_type(),
-            body.len(),
-        );
-
-        if stream.write_all(headers.as_bytes()).await.is_ok() {
-            let _ = stream.write_all(&body).await;
-        }
+        let (stream, _) = listener.accept().await?;
+        tokio::spawn(async move {
+            if let Err(e) = handle_metrics(stream).await {
+                eprintln!("[Rust Metrics Error] Connection failed: {}", e);
+            }
+        });
     }
+}
+
+async fn handle_metrics(mut stream: TcpStream) -> std::io::Result<()> {
+    // Drain the request headers first: closing a socket with unread data
+    // makes the kernel send RST instead of FIN.
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 || request.len() + n > 8192 {
+            return Ok(());
+        }
+        request.extend_from_slice(&chunk[..n]);
+    }
+
+    let mut body = Vec::new();
+    let encoder = TextEncoder::new();
+    encoder
+        .encode(&prometheus::gather(), &mut body)
+        .map_err(std::io::Error::other)?;
+
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        encoder.format_type(),
+        body.len(),
+    );
+
+    stream.write_all(headers.as_bytes()).await?;
+    stream.write_all(&body).await?;
+    stream.shutdown().await
 }
