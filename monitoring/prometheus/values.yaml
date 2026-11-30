@@ -1,0 +1,44 @@
+
+# Reuse existing exporters.
+prometheus-node-exporter:
+  enabled: false
+
+kube-state-metrics:
+  enabled: false
+
+prometheus-pushgateway:
+  enabled: false
+
+# Alertmanager will be deployed later.
+alertmanager:
+  enabled: false
+
+server:
+  replicaCount: 1
+
+  global:
+    scrape_interval: 30s
+    evaluation_interval: 30s
+
+  retention: "7d"
+
+  persistentVolume:
+    enabled: true
+    storageClass: local-path
+    size: 5Gi
+    accessModes:
+      - ReadWriteOnce
+
+  service:
+    type: ClusterIP
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+
+  ingress:
+    enabled: false

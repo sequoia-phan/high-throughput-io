@@ -1,0 +1,31 @@
+
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: prometheus
+  namespace: argocd
+spec:
+  project: default
+
+  sources:
+    # Helm chart
+    - repoURL: https://prometheus-community.github.io/helm-charts
+      chart: prometheus
+      targetRevision: 31.0.0
+      helm:
+        releaseName: prometheus
+        valueFiles:
+          - $values/monitoring/prometheus/values.yaml
+
+    # Configuration from our Git repository
+    - repoURL: https://github.com/sequoia-phan/high-throughput-io.git
+      targetRevision: main
+      ref: values
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+
+  syncPolicy:
+    syncOptions:
+      - CreateNamespace=true
