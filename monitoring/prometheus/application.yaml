@@ -19,7 +19,7 @@ spec:
 
     # Configuration from our Git repository
     - repoURL: https://github.com/sequoia-phan/high-throughput-io.git
-      targetRevision: main
+      targetRevision: dev
       ref: values
 
   destination:
