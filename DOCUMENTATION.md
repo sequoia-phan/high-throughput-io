@@ -1,16 +1,16 @@
 # High-Throughput I/O Logging System — Detailed Documentation
 
-This project experiments with Go-to-Rust ingestion, batching, Unix domain sockets and buffered file writes. The current runnable backend is the Go gRPC orchestrator and Rust engine; the Go agent runs separately. See [INGESTION_PIPELINE_REVIEW.md](INGESTION_PIPELINE_REVIEW.md) for the detailed source review and unverified performance hypotheses.
+This project experiments with Go-to-Rust ingestion, batching, Unix domain sockets and buffered file writes. The current runnable backend is the Go gRPC orchestrator and Rust engine; the Go agent runs separately.
 
 ## Current data flow
 
 1. `cmd/agent/main.go` reads CPU and memory information from `/proc` and invokes unary `UploadMetric` once per entry. It waits for the response, logs it and sleeps 200 µs. The RPC has a two-second deadline. On failure it reconnects; failed TCP probes or readiness checks wait five seconds. `GRPC_SERVER_ADDR` defaults to `127.0.0.1:50099`, and `AGENT_CLIENT_ID` defaults to `vm-pve-host`. The declared sleep flag/environment setting is not used by the loop.
 2. `internal/api/grpc_server.go` converts each request to a `LogEntry`, marks the client seen, and submits it to the batch processor. It returns success after `Submit` even if the queue was full and the entry was dropped. The requests/sec log counts unary submissions, including drops, rather than disk writes. A streaming handler also exists, but the bundled agent does not use it; the handler currently returns the receive error at stream end without sending a success response.
 3. `internal/service/pipeline.go` uses a 200,000-entry channel with the orchestrator's hard-coded batch size of 20,000. Submission is nonblocking and drops when full. One goroutine collects entries and synchronously flushes at 20,000 entries or a 50 ms ticker; it cannot drain the channel during a flush. The declared `BATCH_SIZE`, `FLUSH_INTERVAL` and corresponding flags are not applied by the current `main`. Shutdown flushes the current batch but does not drain the channel.
-4. `internal/storage/uds_engine.go` connects to `/tmp/io_rust_engine.sock`, serializes individual entries as newline-delimited JSON, and writes them under a mutex. Each write has a two-second deadline. The five-second batch context is not used by the bridge. Failed batches are logged and not retried. Go does not read Rust's replies, so its acknowledgement log only means the socket writes completed; unread replies can cause socket backpressure.
+4. `internal/storage/uds_engine.go` connects to `/tmp/io_rust_engine.sock` (the dial has no timeout) and keeps one persistent connection. Under a mutex, it serializes each entry as one line of newline-delimited JSON, writes it, then reads Rust's reply before sending the next entry. Each write-and-reply exchange has a deadline of two seconds or the batch context's deadline, whichever is sooner; the batch context (five seconds, from the pipeline) is also checked before each record. A write error, read error, timeout or any reply other than `OK` closes the connection and fails the batch: earlier records were acknowledged, the in-flight record's outcome is uncertain, and the remaining records are discarded. Failed batches are logged and not retried; the next flush reconnects. The pipeline's "Rust Engine acknowledged the write" log means every record in the batch received `OK`.
 5. `rust_engine/src/main.rs` accepts UDS connections, validates each JSON line, sends it to a bounded 50,000-entry channel, waits for the writer, and replies `OK` or `ERR` before reading the next line on that connection. The single writer appends to a file through a 64 KiB `BufWriter` and flushes each entry. The file is named `./logs/app_YYYY-MM-DD.log` using the date at startup; it is not automatically rotated. Flush is not `fsync`, so a reply does not guarantee durable storage.
 
-There are two independent Unix socket buffers, a Go channel, a current Go batch, and a Rust channel. The normal single Go socket has at most one record awaiting Rust's writer at a time, because the Rust connection task waits for the writer and sends the reply before reading the next line. Multiple connections share the Rust channel.
+There are two independent Unix socket buffers, a Go channel, a current Go batch, and a Rust channel. Because Go waits for each reply and Rust waits for the writer before replying, exactly one record is in flight on the single Go connection at a time. UDS throughput is therefore bounded by the per-record round trip, and a 20,000-record batch must complete within the five-second batch deadline. Multiple connections would share the Rust channel.
 
 ## Other components
 
@@ -47,7 +47,9 @@ Rust's `RUST_SOCKET_PATH` can override its socket, but Go and the container entr
 - `cmd/benchmark`: HTTP benchmark; `cmd/worker` is a placeholder.
 - `internal/api`, `internal/service`, `internal/storage`, `internal/config`: handlers, pipeline, storage bridge and configuration helper.
 - `rust_engine/`: UDS listener, file writer and Rust metrics.
-- `k3s/`: Kubernetes manifests; `Dockerfile` and `entrypoint.sh` are at the root.
+- `deployments/k3s/`: Kustomize base, `homelab` overlay and Argo CD Application; `Dockerfile` and `entrypoint.sh` are at the root.
+- `monitoring/prometheus/`: Argo CD Application and Helm values for Prometheus.
+- `.github/workflows/ci.yaml`: test, image build/publish, and digest promotion into the homelab overlay. See the README's CI/CD and Monitoring sections.
 - `scripts/run-local.sh`: local backend startup helper.
 - [grpc_impl/IMPLEMENTATION_PLAN.md](grpc_impl/IMPLEMENTATION_PLAN.md): historical plan, including work still to be implemented.
 
