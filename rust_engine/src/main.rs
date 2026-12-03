@@ -1,241 +1,146 @@
-use std::{
-    eprintln,
-    error::Error,
-    format,
-    fs::{self},
-    path::Path,
-    println,
-};
-
+#[macro_use]
+mod logging;
+mod conn;
+mod http;
 mod metrics;
+mod state;
+mod writer;
 
 use chrono::Local;
-use prometheus::{Encoder, TextEncoder};
-use serde::Deserialize;
-use serde_json::Value;
-use tokio::{
-    fs::OpenOptions,
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter},
-    net::{TcpListener, TcpStream, UnixListener},
-    sync::{mpsc, oneshot},
+use state::AppState;
+use std::{
+    error::Error, fs, path::Path, path::PathBuf, sync::Arc, sync::atomic::Ordering, time::Duration,
 };
+use tokio::{
+    net::{TcpListener, UnixListener},
+    signal::unix::{SignalKind, signal},
+    sync::{mpsc, watch},
+    task::JoinSet,
+};
+use writer::PendingLog;
 
-struct PendingLog {
-    line: String,
-    ack: oneshot::Sender<Result<(), String>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct LogEntry {
-    client_id: String,
-    timestamp: i64,
-    level: String,
-    message: String,
-    #[serde(default)]
-    payload: Option<Value>,
-}
+const WRITER_QUEUE_CAPACITY: usize = 50_000;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+async fn main() {
+    if let Err(e) = run().await {
+        log_error!("rust engine failed", "error": e.to_string());
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), Box<dyn Error>> {
     let socket_path = std::env::var("RUST_SOCKET_PATH")
         .unwrap_or_else(|_| "/tmp/io_rust_engine.sock".to_string());
     let log_dir = "./logs";
     let metrics_addr =
         std::env::var("RUST_METRICS_ADDR").unwrap_or_else(|_| "0.0.0.0:9090".to_string());
+    let grace = Duration::from_secs(
+        std::env::var("RUST_SHUTDOWN_GRACE_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10),
+    );
 
-    println!("[Rust Engine] Socket path: {}", socket_path);
-    println!("[Rust Engine] Log dir: {}", log_dir);
-    println!("[Rust Engine] Metrics addr: {}", metrics_addr);
+    log_info!("starting rust engine",
+        "socket": socket_path, "log_dir": log_dir, "http_addr": metrics_addr,
+        "writer_queue_capacity": WRITER_QUEUE_CAPACITY, "shutdown_grace_secs": grace.as_secs());
 
-    lazy_static::initialize(&metrics::RUST_WRITE_BYTES_TOTAL);
-    lazy_static::initialize(&metrics::RUST_DISK_FLUSH_DURATION);
-    lazy_static::initialize(&metrics::RUST_DISK_WRITE_FAILURES_TOTAL);
-    lazy_static::initialize(&metrics::RUST_DISK_FLUSH_FAILURES_TOTAL);
-    lazy_static::initialize(&metrics::RUST_INVALID_LOGS_TOTAL);
+    metrics::init();
+    let state = Arc::new(AppState::new());
+
+    // Register signal handlers before anything can block.
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
 
     if !Path::new(log_dir).exists() {
         fs::create_dir_all(log_dir)?;
     }
-
     if Path::new(&socket_path).exists() {
-        println!("[Rust Engine] Removing existing socket file");
+        log_info!("removing stale socket file", "socket": socket_path);
         fs::remove_file(&socket_path)?;
     }
 
-    let (tx, mut rx) = mpsc::channel::<PendingLog>(50_000);
+    // Operational HTTP endpoints (/metrics, /healthz, /readyz).
+    match TcpListener::bind(&metrics_addr).await {
+        Ok(listener) => {
+            log_info!("http server listening", "addr": metrics_addr, "paths": "/metrics /healthz /readyz");
+            tokio::spawn(http::serve(listener, state.clone()));
+        }
+        Err(e) => {
+            log_error!("http server bind failed; metrics and probes unavailable", "addr": metrics_addr, "error": e.to_string());
+        }
+    }
 
-    // ==========================================
-    // TASK 1: BACKGROUND BUFFERED DISK WRITER
-    // ==========================================
-    tokio::spawn(async move {
-        let date_str = Local::now().format("%Y-%m-%d").to_string();
-        let log_file_path = format!("{}/app_{}.log", log_dir, date_str);
+    // Disk writer.
+    let (tx, rx) = mpsc::channel::<PendingLog>(WRITER_QUEUE_CAPACITY);
+    let log_file: PathBuf =
+        format!("{}/app_{}.log", log_dir, Local::now().format("%Y-%m-%d")).into();
+    let writer_task = tokio::spawn(writer::run_writer(log_file, rx, state.clone()));
 
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_file_path)
-            .await
-            .expect("Can't create or open file log");
+    // UDS listener.
+    let listener = UnixListener::bind(&socket_path)?;
+    state.listener_ready.store(true, Ordering::SeqCst);
+    log_info!("uds listener ready", "socket": socket_path);
 
-        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut connections = JoinSet::new();
 
-        println!("[Rust Disk Writer] Ready writing to {}", log_file_path);
-
-        while let Some(pending) = rx.recv().await {
-            let result = async {
-                writer.write_all(pending.line.as_bytes()).await?;
-                let flush_started = std::time::Instant::now();
-                writer.flush().await?;
-                metrics::RUST_DISK_FLUSH_DURATION.observe(flush_started.elapsed().as_secs_f64());
-                Ok::<(), std::io::Error>(())
-            }
-            .await;
-            match result {
-                Ok(()) => {
-                    metrics::RUST_WRITE_BYTES_TOTAL.inc_by(pending.line.len() as u64);
-                    let _ = pending.ack.send(Ok(()));
+    let signal_name = loop {
+        tokio::select! {
+            _ = sigterm.recv() => break "SIGTERM",
+            _ = sigint.recv() => break "SIGINT",
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    metrics::RUST_UDS_CONNECTIONS_TOTAL.inc();
+                    metrics::RUST_UDS_CONNECTIONS_ACTIVE.inc();
+                    log_debug!("uds client connected");
+                    let tx = tx.clone();
+                    let sd = shutdown_rx.clone();
+                    connections.spawn(async move {
+                        let (reason, records) = conn::handle_connection(stream, tx, sd).await;
+                        metrics::RUST_UDS_CONNECTIONS_ACTIVE.dec();
+                        log_debug!("uds client disconnected", "reason": reason.as_str(), "records": records);
+                    });
                 }
                 Err(e) => {
-                    eprintln!("[Disk Writer Error] Failed to write and flush: {}", e);
-                    metrics::RUST_DISK_WRITE_FAILURES_TOTAL.inc();
-                    metrics::RUST_DISK_FLUSH_FAILURES_TOTAL.inc();
-                    let _ = pending.ack.send(Err(e.to_string()));
+                    metrics::RUST_UDS_ERRORS_TOTAL.with_label_values(&["accept"]).inc();
+                    log_warn!("uds accept failed", "error": e.to_string());
                 }
-            }
+            },
+            // Reap finished connection tasks so the set does not grow.
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
         }
-    });
+    };
 
-    tokio::spawn(async move {
-        if let Err(e) = serve_metrics(&metrics_addr).await {
-            eprintln!("[Rust Metrics Error] Failed to serve metrics: {}", e);
-        }
-    });
-
-    // ==========================================
-    // TASK 2: UDS SOCKET LISTENER
-    // ==========================================
-    println!("[Rust Engine] Binding to UDS: {}", socket_path);
-    let listener = UnixListener::bind(&socket_path)?;
-    println!("[Rust Engine] Listening on UDS: {}", socket_path);
-
-    loop {
-        match listener.accept().await {
-            Ok((stream, _)) => {
-                let tx_clone = tx.clone();
-                tokio::spawn(async move {
-                    let mut reader = BufReader::new(stream);
-                    let mut line = String::new();
-
-                    while let Ok(bytes_read) = reader.read_line(&mut line).await {
-                        if bytes_read == 0 {
-                            break;
-                        }
-
-                        // Validate JSON Writer Channel
-                        if let Ok(entry) = serde_json::from_str::<LogEntry>(&line) {
-                            // Read the fields so malformed required data is rejected at ingress.
-                            let _ = (
-                                &entry.client_id,
-                                entry.timestamp,
-                                &entry.level,
-                                &entry.message,
-                                &entry.payload,
-                            );
-                            let (ack_tx, ack_rx) = oneshot::channel();
-                            if let Err(e) = tx_clone
-                                .send(PendingLog {
-                                    line: line.clone(),
-                                    ack: ack_tx,
-                                })
-                                .await
-                            {
-                                eprintln!("[Rust Channel Error] Disk writer channel closed: {}", e);
-                                break;
-                            }
-                            match ack_rx.await {
-                                Ok(Ok(())) => {
-                                    if reader.get_mut().write_all(b"OK\n").await.is_err() {
-                                        break;
-                                    }
-                                }
-                                Ok(Err(message)) => {
-                                    let response = format!("ERR {}\n", message.replace('\n', " "));
-                                    if reader
-                                        .get_mut()
-                                        .write_all(response.as_bytes())
-                                        .await
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                }
-                                Err(_) => break,
-                            }
-                        } else {
-                            eprintln!("[Rust Error] Invalid JSON payload rejected");
-                            metrics::RUST_INVALID_LOGS_TOTAL.inc();
-                            if reader
-                                .get_mut()
-                                .write_all(b"ERR invalid log entry\n")
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-
-                        line.clear();
-                    }
-                });
-            }
-            Err(e) => {
-                eprintln!("[Rust Error] Failed to accept connection: {}", e);
-            }
-        }
+    // Graceful shutdown: stop accepting, let connections finish their current
+    // record, then let the writer drain its queue, flush and fsync.
+    log_info!("shutdown signal received", "signal": signal_name, "open_connections": connections.len());
+    state.shutting_down.store(true, Ordering::SeqCst);
+    drop(listener);
+    if let Err(e) = fs::remove_file(&socket_path) {
+        log_warn!("could not remove socket file", "socket": socket_path, "error": e.to_string());
     }
-}
+    let _ = shutdown_tx.send(true);
 
-async fn serve_metrics(addr: &str) -> Result<(), Box<dyn Error>> {
-    let listener = TcpListener::bind(addr).await?;
-    println!("[Rust Metrics] Listening on http://{}/metrics", addr);
-
-    loop {
-        let (stream, _) = listener.accept().await?;
-        tokio::spawn(async move {
-            if let Err(e) = handle_metrics(stream).await {
-                eprintln!("[Rust Metrics Error] Connection failed: {}", e);
-            }
-        });
-    }
-}
-
-async fn handle_metrics(mut stream: TcpStream) -> std::io::Result<()> {
-    // Drain the request headers first: closing a socket with unread data
-    // makes the kernel send RST instead of FIN.
-    let mut request = Vec::new();
-    let mut chunk = [0u8; 1024];
-    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
-        let n = stream.read(&mut chunk).await?;
-        if n == 0 || request.len() + n > 8192 {
-            return Ok(());
-        }
-        request.extend_from_slice(&chunk[..n]);
+    let drained = tokio::time::timeout(grace, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        log_warn!("connections did not close within the grace period; aborting them",
+            "remaining": connections.len(), "grace_secs": grace.as_secs());
+        connections.shutdown().await;
     }
 
-    let mut body = Vec::new();
-    let encoder = TextEncoder::new();
-    encoder
-        .encode(&prometheus::gather(), &mut body)
-        .map_err(std::io::Error::other)?;
-
-    let headers = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        encoder.format_type(),
-        body.len(),
-    );
-
-    stream.write_all(headers.as_bytes()).await?;
-    stream.write_all(&body).await?;
-    stream.shutdown().await
+    drop(tx); // last sender: the writer exits after draining its queue
+    match tokio::time::timeout(grace, writer_task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => log_error!("disk writer task panicked", "error": e.to_string()),
+        Err(_) => {
+            log_error!("disk writer did not finish within the grace period", "grace_secs": grace.as_secs())
+        }
+    }
+    log_info!("shutdown complete");
+    Ok(())
 }
