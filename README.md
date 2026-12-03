@@ -128,8 +128,13 @@ Logs can be viewed with `docker logs -f htiol`.
 
 ### Configuration
 - **Agent**: `GRPC_SERVER_ADDR` (default `127.0.0.1:50099`) and `AGENT_CLIENT_ID` (default `vm-pve-host`).
-- **Orchestrator**: the running pipeline uses hard-coded batch size 20,000, interval 50 ms, and socket path `/tmp/io_rust_engine.sock`; declared batch flags/environment variables are not applied.
-- **Rust**: `RUST_METRICS_ADDR` (default `0.0.0.0:9090`) and `RUST_SOCKET_PATH` (default `/tmp/io_rust_engine.sock`). Changing the latter alone does not change the Go or entrypoint path.
+- **Orchestrator**: the running pipeline uses hard-coded batch size 20,000 and interval 50 ms; declared batch flags/environment variables are not applied. `GRPC_ADDR` (default `0.0.0.0:50099`), `OPS_HTTP_ADDR` (default `0.0.0.0:8080`), `RUST_SOCKET_PATH`, `SHUTDOWN_TIMEOUT` (default `20s`), `LOG_LEVEL`.
+- **Rust**: `RUST_METRICS_ADDR` (default `0.0.0.0:9090`), `RUST_SOCKET_PATH` (default `/tmp/io_rust_engine.sock`, also read by the orchestrator and entrypoint), `RUST_SHUTDOWN_GRACE_SECS` (default `10`), `RUST_LOG_LEVEL`.
+
+### Observability
+- Go orchestrator: `/metrics`, `/healthz`, `/readyz` on `:8080`. Rust engine: `/metrics`, `/healthz`, `/readyz` on `:9090`.
+- Both processes log JSON lines to stdout and shut down gracefully on SIGTERM (Go drains its queue into Rust first; Rust then flushes and fsyncs).
+- Full metric list, endpoint semantics, PromQL examples and shutdown details: [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md).
 
 ## Current limitations
 

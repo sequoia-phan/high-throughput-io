@@ -4,12 +4,15 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io/internal/observability"
 	"io/internal/storage"
-	"log"
+	"log/slog"
 	"net"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	metricspb "io/internal/api"
@@ -108,17 +111,29 @@ func (a *Agent) readMem() float64 {
 	return ((total - free) / total) * 100
 }
 
-func (a *Agent) Run() {
-	for {
-		log.Printf("--- Starting Connection Probe to %s ---", a.serverAddr)
+// sleepCtx waits for d or until ctx is done; it reports whether ctx is still live.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (a *Agent) Run(ctx context.Context) {
+	log := slog.Default().With("server", a.serverAddr)
+	for ctx.Err() == nil {
+		log.Info("probing server")
 
 		if err := a.testRawTCP(); err != nil {
-			log.Printf("❌ RAW TCP FAILURE: %v", err)
-			log.Println("The server is not accepting TCP connections. Check Firewall/Listening IP.")
-			time.Sleep(5 * time.Second)
+			log.Error("tcp probe failed: server not accepting connections", "error", err.Error(), "retry_in", "5s")
+			sleepCtx(ctx, 5*time.Second)
 			continue
 		}
-		log.Println("✅ RAW TCP SUCCESS: The port is open and accepting data.")
+		log.Debug("tcp probe succeeded")
 
 		conn, err := grpc.NewClient(
 			a.serverAddr,
@@ -126,8 +141,8 @@ func (a *Agent) Run() {
 		)
 
 		if err != nil {
-			log.Printf("❌ gRPC Client Error: %v", err)
-			time.Sleep(5 * time.Second)
+			log.Error("grpc client creation failed", "error", err.Error(), "retry_in", "5s")
+			sleepCtx(ctx, 5*time.Second)
 			continue
 		}
 		a.conn = conn
@@ -136,26 +151,28 @@ func (a *Agent) Run() {
 		a.conn.Connect()
 
 		if err := a.waitForReady(5 * time.Second); err != nil {
-			log.Printf("❌ gRPC PROTOCOL FAILURE: %v", err)
-			log.Println("TCP is open, but gRPC/HTTP2 handshake failed.")
+			log.Error("grpc handshake failed: tcp open but http2/grpc not ready", "error", err.Error(), "retry_in", "5s")
 			a.conn.Close()
-			time.Sleep(5 * time.Second)
+			sleepCtx(ctx, 5*time.Second)
 			continue
 		}
 
-		log.Println("✅ gRPC CONNECTION ESTABLISHED.")
+		log.Info("grpc connection established")
 
-		for {
+		var pushed int64
+		for ctx.Err() == nil {
 			metric := a.CollectMetrics()
 			if err := a.realGrpcInvoke(metric); err != nil {
-				log.Printf("❌ Push Error: %v", err)
+				log.Error("push failed, reconnecting", "error", err.Error(), "pushed_on_connection", pushed)
 				break
 			}
-			log.Printf("[Push] ✅ %s", metric.Message)
+			pushed++
+			log.Debug("push succeeded", "message", metric.Message)
 			time.Sleep(200 * time.Microsecond)
 		}
 		a.conn.Close()
 	}
+	log.Info("agent stopped")
 }
 
 func (a *Agent) testRawTCP() error {
@@ -238,9 +255,12 @@ func main() {
 		serverAddr = "127.0.0.1:50099"
 	}
 
-	log.Printf("Agent ID: %s", clientID)
-	log.Printf("Connecting to gRPC server: %s", serverAddr)
+	slog.SetDefault(observability.NewLogger(os.Stdout, os.Getenv("LOG_LEVEL"), "agent").With("client_id", clientID))
+	slog.Info("starting agent", "server", serverAddr)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	agent := NewAgent(clientID, serverAddr)
-	agent.Run()
+	agent.Run(ctx)
 }

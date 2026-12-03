@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"io/internal/api"
+	"io/internal/observability"
 	"io/internal/service"
 	"io/internal/storage"
-	"log"
+	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
@@ -15,6 +19,7 @@ import (
 )
 
 // ----- flags ---------------------------------------------------------
+// NOTE: declared but not yet applied; the pipeline below uses fixed values.
 var (
 	batchSizeFlag = flag.Int("batch-size", 20_000, "number of entries that trigger a flush")
 	flushDurFlag  = flag.Duration("flush-interval", 500*time.Millisecond, "max time to wait before flushing a partial batch")
@@ -39,36 +44,125 @@ var (
 
 // ---------------------------------------------------------------------
 
+const (
+	batchSize       = 20000
+	flushInterval   = 50 * time.Millisecond
+	agentTimeout    = 15 * time.Second
+	livenessTimeout = 30 * time.Second
+)
+
+func getenv(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
 func main() {
-	log.Println("🚀 Starting Production High-Throughput Push-Based Orchestrator...")
+	os.Exit(run())
+}
 
-	// 1. Initialize Storage Engine - Using the socket path used by the Rust binary
-	engine := storage.NewUDSEngine("/tmp/io_rust_engine.sock")
+func run() int {
+	logger := observability.NewLogger(os.Stdout, getenv("LOG_LEVEL", "info"), "orchestrator")
+	slog.SetDefault(logger)
 
-	// 2. Initialize Production Pipeline (The Shock Absorber)
-	pipeline := service.NewBatchProcessor(engine, 20000, 50*time.Millisecond)
+	socketPath := getenv("RUST_SOCKET_PATH", "/tmp/io_rust_engine.sock")
+	grpcAddr := getenv("GRPC_ADDR", "0.0.0.0:50099")
+	opsAddr := getenv("OPS_HTTP_ADDR", "0.0.0.0:8080")
+	shutdownTimeout, err := time.ParseDuration(getenv("SHUTDOWN_TIMEOUT", "20s"))
+	if err != nil || shutdownTimeout <= 0 {
+		logger.Error("invalid SHUTDOWN_TIMEOUT", "value", os.Getenv("SHUTDOWN_TIMEOUT"))
+		return 2
+	}
+
+	logger.Info("starting orchestrator",
+		"grpc_addr", grpcAddr, "ops_addr", opsAddr, "rust_socket", socketPath,
+		"batch_size", batchSize, "flush_interval", flushInterval.String(),
+		"shutdown_timeout", shutdownTimeout.String())
+
+	reg := observability.NewRegistry()
+	metrics := observability.NewMetrics(reg)
+
+	engine := storage.NewUDSEngine(socketPath, metrics, logger)
+	pipeline := service.NewBatchProcessor(engine, batchSize, flushInterval, metrics, logger)
 	pipeline.Start()
 
-	// 3. Initialize Health Tracker (Tracks VM heartbeats)
-	health := service.NewHealthTracker(15 * time.Second)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	health.Start(ctx)
+	agents := service.NewHealthTracker(agentTimeout, logger)
+	agents.Start(ctx)
 
-	// 4. Initialize gRPC Server (The Sink)
-	grpcServer := api.NewMetricsServer(pipeline, health)
+	health := observability.NewHealth(pipeline.Heartbeat, livenessTimeout,
+		observability.Check{Name: "rust_engine", Fn: engine.Ping},
+		observability.Check{Name: "pipeline", Fn: pipeline.ReadinessCheck},
+	)
 
-	go grpcServer.Start("50099")
+	errCh := make(chan error, 2)
 
-	log.Println("✅ System is live. Listening for gRPC pushes on port 50099.")
-	log.Println("Connected to Rust Storage Engine via /tmp/io_rust_engine.sock")
-	log.Println("Waiting for VM Agents to push metrics... Press Ctrl+C to stop.")
+	opsServer := &http.Server{
+		Addr:              opsAddr,
+		Handler:           observability.NewOpsHandler(reg, health),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	opsLis, err := net.Listen("tcp", opsAddr)
+	if err != nil {
+		logger.Error("ops http listen failed", "addr", opsAddr, "error", err.Error())
+		return 1
+	}
+	go func() {
+		logger.Info("ops http server listening", "addr", opsAddr, "paths", "/metrics /healthz /readyz")
+		if err := opsServer.Serve(opsLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+	}()
 
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	<-sigChan
+	grpcLis, err := net.Listen("tcp", grpcAddr)
+	if err != nil {
+		logger.Error("grpc listen failed", "addr", grpcAddr, "error", err.Error())
+		return 1
+	}
+	grpcServer := api.NewMetricsServer(pipeline, agents, metrics, logger)
+	go func() {
+		if err := grpcServer.Serve(grpcLis); err != nil {
+			errCh <- err
+		}
+	}()
+	health.SetServing(true)
+	logger.Info("orchestrator ready")
 
-	log.Println("Stopping services...")
-	pipeline.Stop()
-	log.Println("Shutdown complete.")
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	exitCode := 0
+	select {
+	case sig := <-sigCh:
+		logger.Info("shutdown signal received", "signal", sig.String())
+	case err := <-errCh:
+		logger.Error("server failed, shutting down", "error", err.Error())
+		exitCode = 1
+	}
+
+	// Shutdown order: fail readiness, stop taking RPCs, drain the queue to
+	// Rust, close the socket, and keep /metrics and probes up until last.
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer shutdownCancel()
+
+	health.SetDraining()
+	health.SetServing(false)
+	grpcServer.Shutdown(shutdownCtx)
+
+	if err := pipeline.Stop(shutdownCtx); err != nil {
+		logger.Error("pipeline did not drain before the shutdown deadline", "error", err.Error())
+		exitCode = 1
+	}
+	if err := engine.Close(); err != nil {
+		logger.Warn("closing rust engine connection failed", "error", err.Error())
+	}
+	cancel()
+
+	if err := opsServer.Shutdown(shutdownCtx); err != nil {
+		logger.Warn("ops http server shutdown incomplete", "error", err.Error())
+	}
+	logger.Info("shutdown complete", "exit_code", exitCode)
+	return exitCode
 }

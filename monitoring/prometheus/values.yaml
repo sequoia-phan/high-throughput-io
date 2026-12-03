@@ -1,0 +1,115 @@
+
+# Reuse existing exporters.
+prometheus-node-exporter:
+  enabled: false
+
+kube-state-metrics:
+  enabled: false
+
+prometheus-pushgateway:
+  enabled: false
+
+# Alertmanager will be deployed later.
+alertmanager:
+  enabled: false
+
+server:
+  replicaCount: 1
+
+  global:
+    scrape_interval: 30s
+    evaluation_interval: 30s
+
+  retention: "7d"
+
+  persistentVolume:
+    enabled: true
+    storageClass: local-path
+    size: 5Gi
+    accessModes:
+      - ReadWriteOnce
+
+  service:
+    type: ClusterIP
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+
+  ingress:
+    enabled: false
+
+extraScrapeConfigs: |
+  - job_name: node-exporter-homelab
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names:
+            - monitoring
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app]
+        action: keep
+        regex: node-exporter
+      - source_labels: [__meta_kubernetes_pod_phase]
+        action: keep
+        regex: Running
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        action: keep
+        regex: metrics
+      - source_labels: [__meta_kubernetes_pod_node_name]
+        target_label: node
+
+  - job_name: high-throughput-io
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names:
+            - ingestion
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app]
+        action: keep
+        regex: high-throughput-io
+      - source_labels: [__meta_kubernetes_pod_phase]
+        action: keep
+        regex: Running
+      # Rust engine on "metrics" (9090), Go orchestrator on "ops" (8080).
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        action: keep
+        regex: metrics|ops
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        regex: metrics
+        target_label: component
+        replacement: rust_engine
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        regex: ops
+        target_label: component
+        replacement: orchestrator
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+      - source_labels: [__meta_kubernetes_pod_node_name]
+        target_label: node
+
+  - job_name: kube-state-metrics-homelab
+    static_configs:
+      - targets:
+          - kube-state-metrics.monitoring.svc.cluster.local:8080
+          
+  - job_name: argocd-application-controller
+    static_configs:
+      - targets:
+          - argocd-metrics.argocd.svc.cluster.local:8082
+
+  - job_name: argocd-server
+    static_configs:
+      - targets:
+          - argocd-server-metrics.argocd.svc.cluster.local:8083
+
+  - job_name: argocd-notifications
+    static_configs:
+      - targets:
+          - argocd-notifications-controller-metrics.argocd.svc.cluster.local:9001
+
