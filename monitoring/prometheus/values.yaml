@@ -63,6 +63,36 @@ extraScrapeConfigs: |
       - source_labels: [__meta_kubernetes_pod_node_name]
         target_label: node
 
+  - job_name: high-throughput-io
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names:
+            - ingestion
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app]
+        action: keep
+        regex: high-throughput-io
+      - source_labels: [__meta_kubernetes_pod_phase]
+        action: keep
+        regex: Running
+      # Rust engine on "metrics" (9090), Go orchestrator on "ops" (8080).
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        action: keep
+        regex: metrics|ops
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        regex: metrics
+        target_label: component
+        replacement: rust_engine
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        regex: ops
+        target_label: component
+        replacement: orchestrator
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+      - source_labels: [__meta_kubernetes_pod_node_name]
+        target_label: node
+
   - job_name: kube-state-metrics-homelab
     static_configs:
       - targets:
