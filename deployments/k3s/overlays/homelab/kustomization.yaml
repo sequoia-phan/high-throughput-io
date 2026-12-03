@@ -12,5 +12,5 @@ patches:
 
 images:
   - name: ghcr.io/sequoia-phan/high-throughput-io
-    digest: sha256:1f015c5015de464904df8a6c1c06b7f017f656ad9a55c2a3f7153ecbd92dab81
+    digest: sha256:ecdae6b0d635769beaab6ee3d8f7ac06c58c1e64ae55c4200ee6fb713b3302e6
 
