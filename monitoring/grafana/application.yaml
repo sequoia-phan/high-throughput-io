@@ -1,0 +1,35 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: grafana
+  namespace: argocd
+spec:
+  project: default
+
+  sources:
+    # Helm chart (grafana-community; the old grafana.github.io chart is deprecated)
+    - repoURL: https://grafana-community.github.io/helm-charts
+      chart: grafana
+      targetRevision: 14.7.1
+      helm:
+        releaseName: grafana
+        valueFiles:
+          - $values/monitoring/grafana/values.yaml
+
+    # Values from our Git repository
+    - repoURL: https://github.com/sequoia-phan/high-throughput-io.git
+      targetRevision: dev
+      ref: values
+
+    # Dashboards: ConfigMaps labelled grafana_dashboard, loaded by the sidecar
+    - repoURL: https://github.com/sequoia-phan/high-throughput-io.git
+      targetRevision: dev
+      path: monitoring/grafana/dashboards
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+
+  syncPolicy:
+    syncOptions:
+      - CreateNamespace=true
