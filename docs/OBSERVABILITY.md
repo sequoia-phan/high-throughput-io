@@ -199,14 +199,31 @@ In normal operation both stop in well under a second.
 The orchestrator and the entrypoint now read `RUST_SOCKET_PATH` too, so one
 variable changes the socket path everywhere.
 
-## Kubernetes / Prometheus follow-ups (not applied)
+## Kubernetes, Prometheus and Grafana
 
-No manifests, Helm values, CI or GitOps files were changed. To use these
-features in the cluster you would need to:
+**Deployment** (`deployments/k3s/base/deployment.yaml`):
 
-1. **Deployment** (`deployments/k3s/base/deployment.yaml`): add container port `8080` (name e.g. `ops`), and probes:
-   - `livenessProbe` → `GET /healthz` on 8080 (e.g. `periodSeconds: 10`, `failureThreshold: 3`);
-   - `readinessProbe` → `GET /readyz` on 8080 (covers Go plus Rust socket reachability; Rust's own `/readyz` on 9090 can be a second check if wanted).
-   - Optionally set `terminationGracePeriodSeconds: 45` so the worst-case shutdown above fits.
-2. **Scraping**: two ports now carry metrics (9090 Rust, 8080 Go). The `prometheus.io/port` annotation can name only one port, so annotation-based discovery would miss one of them. A dedicated scrape job in `monitoring/prometheus/values.yaml` (e.g. `high-throughput-io`, selecting `app=high-throughput-io` in namespace `ingestion` and keeping both container ports) handles both.
-3. **Image**: the current `Dockerfile` already copies `entrypoint.sh` and needs no change. `EXPOSE` could list 8080 for documentation.
+- container ports `grpc` 50099, `metrics` 9090 (Rust) and `ops` 8080 (Go);
+- `livenessProbe` → `GET /healthz` on `ops`, `readinessProbe` → `GET /readyz` on `ops`;
+- `terminationGracePeriodSeconds: 45`, so the worst-case shutdown above fits.
+
+**Scraping** (`monitoring/prometheus/values.yaml`, read by the `prometheus` Argo app from the `dev` branch): the `high-throughput-io` job finds the running `app=high-throughput-io` pods in namespace `ingestion` and scrapes both the `metrics` and `ops` ports, adding the label `component` = `rust_engine` | `orchestrator`. The pod has no `prometheus.io/*` annotations, so nothing else scrapes it. The scrape interval is 30 s, so use windows of `[2m]` or more in `rate()`.
+
+**Grafana** (`monitoring/grafana/`, Argo app `grafana`, chart `grafana-community/grafana`):
+
+- UI: `http://<any node IP>:30300` (NodePort), user `admin`. The password is generated on first install:
+  `kubectl -n monitoring get secret grafana -o jsonpath='{.data.admin-password}' | base64 -d`
+- The Prometheus data source and the **High-Throughput IO** dashboard are provisioned from Git. Each JSON file in `monitoring/grafana/dashboards/` becomes a ConfigMap labelled `grafana_dashboard: "1"`, which the Grafana sidecar loads.
+- Grafana has no volume, so changes made only in the UI are lost when the pod restarts. To change the dashboard, edit the JSON (or export it from the UI: *Share → Export → Save to file*), commit it to `dev` and sync the `grafana` app.
+
+The dashboard rows:
+
+| Row | Shows |
+|---|---|
+| Overview | targets up, Go → Rust socket, end-to-end throughput, drops in the time range, gRPC error ratio, Go queue saturation |
+| Throughput | records/s received vs written (Go and Rust), disk bytes/s, gRPC requests by code |
+| Errors and drops | drops by reason, socket failures by op, Rust disk/socket errors, gRPC errors, batch results, reconnects |
+| Latency | p50/p95/p99 of gRPC handler, per-record round trip, Rust disk flush, batch flush; batch size |
+| Saturation and resources | queue depths vs capacity, container and Go CPU/memory, Rust socket connections, goroutines |
+
+The Rust engine exports no `process_*` metrics, so CPU and memory come from cAdvisor (`container_*` for the whole container) next to the Go process's own metrics.
