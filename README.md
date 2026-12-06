@@ -39,9 +39,9 @@ VM agent --gRPC--> Go orchestrator --Unix socket--> Rust engine
 - Buffers logs and flushes based on batch size (20,000) or ticker (50 ms). The 200,000-entry channel drops new entries when full.
 - The single worker cannot drain its queue while synchronously writing a batch.
 
-### VM Agent (`cmd/agent/main.go`)
+### VM Agent (`cmd/agent`)
 - Collects system metrics (CPU, memory) from `/proc/stat` and `/proc/meminfo`.
-- Pushes one metric per synchronous gRPC call, then sleeps 200 µs. The declared sleep flag/environment variable is not used by the loop.
+- Pushes one metric per synchronous gRPC call, then pauses for `-interval` / `AGENT_INTERVAL` (default 200 µs). Options and examples: [docs/AGENT.md](docs/AGENT.md).
 - Retries connection probes and gRPC readiness; failed probes/readiness checks wait five seconds.
 
 ### Rust Storage Engine (`rust_engine/src/main.rs`)
@@ -106,7 +106,7 @@ Regenerate whenever `grpc_impl/metrics.proto` changes.
    ```
 3. Start VM agent:
    ```bash
-   ./bin/release/grpc-agent    # or: go run ./cmd/agent/main.go
+   ./bin/release/grpc-agent    # or: go run ./cmd/agent   (options: docs/AGENT.md)
    ```
 
 ### Run (Containerized)
