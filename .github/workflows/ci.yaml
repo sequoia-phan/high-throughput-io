@@ -1,10 +1,23 @@
 name: Go-Rust CI
 
+# Only the jobs affected by a change run:
+#   Go/Rust source changed    -> tests + image build (+ publish & promote on main)
+#   monitoring/ deployments/  -> config validation only (no image build)
+#   docs / markdown only      -> basic checks only
+# "Run workflow" (workflow_dispatch) with force_build runs everything and, on
+# main, publishes and promotes a new image.
+
 on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: Run all checks and build the image even if no app code changed (publishes and promotes when run on main)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -15,10 +28,119 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  test:
-    name: Test Go and Rust
+  changes:
+    name: Detect changes
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read # paths-filter lists PR files through the API
+    outputs:
+      go: ${{ steps.decide.outputs.go }}
+      rust: ${{ steps.decide.outputs.rust }}
+      config: ${{ steps.decide.outputs.config }}
+      build: ${{ steps.decide.outputs.build }}
+      publish: ${{ steps.decide.outputs.publish }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
+      # Manual runs have no "previous commit" to diff against; force_build
+      # covers them instead.
+      - name: Filter changed paths
+        id: filter
+        if: github.event_name != 'workflow_dispatch'
+        uses: dorny/paths-filter@v4
+        with:
+          filters: |
+            go:
+              - 'cmd/**'
+              - 'internal/**'
+              - 'pkg/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'grpc_impl/**/*.proto'
+            rust:
+              - 'rust_engine/src/**'
+              - 'rust_engine/Cargo.toml'
+              - 'rust_engine/Cargo.lock'
+            image:
+              - 'Dockerfile'
+              - 'entrypoint.sh'
+              - '.dockerignore'
+            config:
+              - 'monitoring/**'
+              - 'deployments/**'
+              - 'scripts/ci/**'
+            ci:
+              - '.github/workflows/**'
+
+      - name: Decide which jobs run
+        id: decide
+        env:
+          GO: ${{ steps.filter.outputs.go }}
+          RUST: ${{ steps.filter.outputs.rust }}
+          IMAGE: ${{ steps.filter.outputs.image }}
+          CONFIG: ${{ steps.filter.outputs.config }}
+          WORKFLOWS: ${{ steps.filter.outputs.ci }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_build }}
+          ON_MAIN: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+        run: |
+          any() { for v in "$@"; do [ "$v" = true ] && { echo true; return; }; done; echo false; }
+          app=$(any "$GO" "$RUST" "$IMAGE" "$FORCE")
+          # A workflow change runs every check and builds (without publishing)
+          # so CI edits are tested by the PR that makes them.
+          {
+            echo "go=$(any "$GO" "$WORKFLOWS" "$FORCE")"
+            echo "rust=$(any "$RUST" "$WORKFLOWS" "$FORCE")"
+            echo "config=$(any "$CONFIG" "$WORKFLOWS" "$FORCE")"
+            echo "build=$(any "$app" "$WORKFLOWS")"
+            # Publish and promote only when what goes into the image changed.
+            echo "publish=$([ "$app" = true ] && [ "$ON_MAIN" = true ] && echo true || echo false)"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  basic:
+    name: Basic checks
+    needs: changes
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: YAML and JSON syntax
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || pip install --quiet pyyaml
+          git ls-files -z '*.yaml' '*.yml' '*.json' | python3 -c '
+          import json, sys, yaml
+          bad = 0
+          for path in filter(None, sys.stdin.read().split("\0")):
+              try:
+                  with open(path) as f:
+                      json.load(f) if path.endswith(".json") else list(yaml.safe_load_all(f))
+              except Exception as e:
+                  print(f"::error file={path}::{e}")
+                  bad += 1
+          sys.exit(1 if bad else 0)
+          '
+
+      - name: Shell script syntax
+        run: |
+          for f in entrypoint.sh $(git ls-files 'scripts/*.sh'); do
+            bash -n "$f" || { echo "::error file=$f::syntax error"; exit 1; }
+          done
+
+      - name: Go formatting
+        run: |
+          unformatted=$(git ls-files -z '*.go' | xargs -0 gofmt -l)
+          if [ -n "$unformatted" ]; then
+            echo "::error::Run gofmt -w on: $unformatted"
+            exit 1
+          fi
+
+  test-go:
+    name: Test Go
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -29,16 +151,66 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Test Go application
-        run: go test ./...
+      - name: Vet
+        run: go vet ./...
 
-      - name: Test Rust engine
+      - name: Test (race detector)
+        run: go test -race ./...
+
+  test-rust:
+    name: Test Rust
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
         working-directory: rust_engine
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install rustfmt and clippy
+        run: rustup component add rustfmt clippy
+
+      - name: Cache cargo registry and build output
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust_engine
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
         run: cargo test --locked
+
+  validate-config:
+    name: Validate cluster config
+    needs: changes
+    if: needs.changes.outputs.config == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Validate manifests, Helm values, Prometheus config and dashboards
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || pip install --quiet pyyaml
+          scripts/ci/validate-config.sh
 
   build-and-publish:
     name: Build and publish container
-    needs: test
+    needs: [changes, basic, test-go, test-rust]
+    # Run when the image is affected and no prerequisite failed (skipped
+    # test jobs are fine: e.g. a Go-only change skips the Rust tests).
+    if: >-
+      always() && needs.changes.outputs.build == 'true' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-latest
 
     permissions:
@@ -56,7 +228,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
-        if: github.event_name == 'push'
+        if: needs.changes.outputs.publish == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -69,13 +241,13 @@ jobs:
         with:
           context: .
           platforms: linux/amd64
-          push: ${{ github.event_name == 'push' }}
+          push: ${{ needs.changes.outputs.publish == 'true' }}
           tags: ghcr.io/sequoia-phan/high-throughput-io:sha-${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Verify image digest output
-        if: github.event_name == 'push'
+        if: needs.changes.outputs.publish == 'true'
         env:
           IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
@@ -88,8 +260,8 @@ jobs:
 
   promote-image:
     name: Promote image to homelab
-    needs: build-and-publish
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [changes, build-and-publish]
+    if: needs.changes.outputs.publish == 'true' && needs.build-and-publish.result == 'success'
     runs-on: ubuntu-latest
 
     permissions:
@@ -120,7 +292,7 @@ jobs:
       - name: Update Kustomize image digest
         env:
           IMAGE_DIGEST: ${{ needs.build-and-publish.outputs.image_digest }}
-        run: |  
+        run: |
           python3 - <<'PY'
           import os
           import re
@@ -173,3 +345,21 @@ jobs:
           git fetch origin main
           git rebase origin/main
           git push origin HEAD:main
+
+  # Single status to require in branch protection: green when every job that
+  # ran succeeded (skipped jobs count as fine).
+  ci-ok:
+    name: CI result
+    needs: [changes, basic, test-go, test-rust, validate-config, build-and-publish, promote-image]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check job results
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          echo "$RESULTS"
+          if echo "$RESULTS" | grep -qE '"(failure|cancelled)"'; then
+            echo "::error::One or more jobs failed or were cancelled"
+            exit 1
+          fi

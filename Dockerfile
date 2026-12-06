@@ -10,8 +10,11 @@ WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
 
-# Copy source code
-COPY . .
+# Copy only the Go sources, so changes elsewhere in the repo (docs,
+# monitoring config, the Rust engine) do not invalidate this layer's cache.
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+COPY pkg/ ./pkg/
 
 # Build Go agent and server (statically linked)
 RUN CGO_ENABLED=0 GOOS=linux go build -o /bin/grpc-agent ./cmd/agent/main.go
@@ -27,13 +30,22 @@ RUN apt-get update && \
 
 WORKDIR /app
 
-# Copy Rust source
-COPY rust_engine/ ./rust_engine/
+RUN rustup target add x86_64-unknown-linux-musl
+
+# Build the dependencies first, from the manifests alone with a placeholder
+# main.rs, so this (slow) layer stays cached until Cargo.toml/Cargo.lock change.
+COPY rust_engine/Cargo.toml rust_engine/Cargo.lock ./rust_engine/
+RUN cd rust_engine && \
+    mkdir src && echo 'fn main() {}' > src/main.rs && \
+    cargo build --release --locked --target x86_64-unknown-linux-musl && \
+    rm -rf src target/x86_64-unknown-linux-musl/release/.fingerprint/rust_engine-* \
+           target/x86_64-unknown-linux-musl/release/deps/rust_engine-*
 
 # Build Rust engine with musl target for static linking
-RUN rustup target add x86_64-unknown-linux-musl && \
-    cd rust_engine && \
-    cargo build --release --target x86_64-unknown-linux-musl
+COPY rust_engine/src/ ./rust_engine/src/
+RUN cd rust_engine && \
+    touch src/main.rs && \
+    cargo build --release --locked --target x86_64-unknown-linux-musl
 
 # ========== FINAL STAGE ==========
 FROM alpine:3.20
@@ -62,7 +74,8 @@ RUN chmod +x /bin/grpc-agent /bin/grpc-server /bin/rust_engine
 RUN chown -R appuser:appgroup /bin/grpc-agent /bin/grpc-server /bin/rust_engine
 
 # Expose ports
-EXPOSE 50099 9090
+# 50099 gRPC, 8080 Go metrics/health, 9090 Rust metrics/health
+EXPOSE 50099 8080 9090
 
 # Switch to non-root user
 USER appuser
