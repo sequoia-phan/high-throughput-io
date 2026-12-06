@@ -9,4 +9,4 @@ See the root [README](../README.md) for build and run instructions. A full Go qu
 
 ## Planned configuration wiring
 
-The earlier plan described `-sleep`/`AGENT_SLEEP` for the agent and `-batch-size`/`BATCH_SIZE` and `-flush-interval`/`FLUSH_INTERVAL` for the orchestrator. These remain intended configuration knobs, but are not currently wired into the running loops. Once implemented, their behavior and defaults should be verified before using them in load tests.
+The agent's options (`-server`, `-id`, `-interval`, `-log-level` and their environment variables) are documented in `docs/AGENT.md`. The earlier plan also described `-batch-size`/`BATCH_SIZE` and `-flush-interval`/`FLUSH_INTERVAL` for the orchestrator. These remain intended configuration knobs, but are not currently wired into the running loops. Once implemented, their behavior and defaults should be verified before using them in load tests.

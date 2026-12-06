@@ -14,8 +14,8 @@ RUN go mod download
 COPY . .
 
 # Build Go agent and server (statically linked)
-RUN CGO_ENABLED=0 GOOS=linux go build -o /bin/grpc-agent ./cmd/agent/main.go
-RUN CGO_ENABLED=0 GOOS=linux go build -o /bin/grpc-server ./cmd/orchestrator/main.go
+RUN CGO_ENABLED=0 GOOS=linux go build -o /bin/grpc-agent ./cmd/agent
+RUN CGO_ENABLED=0 GOOS=linux go build -o /bin/grpc-server ./cmd/orchestrator
 
 # ========== RUST BUILD STAGE ==========
 FROM rust:1-slim AS rust-builder
