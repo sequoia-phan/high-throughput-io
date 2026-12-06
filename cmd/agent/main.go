@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io/internal/observability"
@@ -22,31 +23,18 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-// ----- flags ---------------------------------------------------------
-var (
-	agentSleep    = flag.Duration("sleep", 1*time.Millisecond, "time to sleep between metric pushes (e.g. 200ms, 500us)")
-	agentEnvSleep = func() time.Duration {
-		if v := os.Getenv("AGENT_SLEEP"); v != "" {
-			if d, err := time.ParseDuration(v); err == nil {
-				return d
-			}
-		}
-		return *agentSleep
-	}()
-)
-
-// ---------------------------------------------------------------------
-
 type Agent struct {
 	clientID   string
 	serverAddr string
+	interval   time.Duration
 	conn       *grpc.ClientConn
 }
 
-func NewAgent(id, addr string) *Agent {
+func NewAgent(id, addr string, interval time.Duration) *Agent {
 	return &Agent{
 		clientID:   id,
 		serverAddr: addr,
+		interval:   interval,
 	}
 }
 
@@ -125,6 +113,7 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 
 func (a *Agent) Run(ctx context.Context) {
 	log := slog.Default().With("server", a.serverAddr)
+	var total int64
 	for ctx.Err() == nil {
 		log.Info("probing server")
 
@@ -167,12 +156,15 @@ func (a *Agent) Run(ctx context.Context) {
 				break
 			}
 			pushed++
+			total++
 			log.Debug("push succeeded", "message", metric.Message)
-			time.Sleep(200 * time.Microsecond)
+			if a.interval > 0 {
+				sleepCtx(ctx, a.interval)
+			}
 		}
 		a.conn.Close()
 	}
-	log.Info("agent stopped")
+	log.Info("agent stopped", "pushed_total", total)
 }
 
 func (a *Agent) testRawTCP() error {
@@ -239,28 +231,21 @@ func (a *Agent) realGrpcInvoke(entry storage.LogEntry) error {
 }
 
 func main() {
-	// clientID := "vm-pve-host"
-	// serverAddr := "192.168.1.53:50099"
-
-	// agent := NewAgent(clientID, serverAddr)
-	// agent.Run()
-
-	clientID := os.Getenv("AGENT_CLIENT_ID")
-	if clientID == "" {
-		clientID = "vm-pve-host"
+	cfg, err := loadConfig(os.Args[1:], os.Getenv, os.Stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "grpc-agent:", err)
+		os.Exit(2)
 	}
 
-	serverAddr := os.Getenv("GRPC_SERVER_ADDR")
-	if serverAddr == "" {
-		serverAddr = "127.0.0.1:50099"
-	}
-
-	slog.SetDefault(observability.NewLogger(os.Stdout, os.Getenv("LOG_LEVEL"), "agent").With("client_id", clientID))
-	slog.Info("starting agent", "server", serverAddr)
+	slog.SetDefault(observability.NewLogger(os.Stdout, cfg.logLevel, "agent").With("client_id", cfg.clientID))
+	slog.Info("starting agent", "server", cfg.serverAddr, "interval", cfg.interval.String())
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	agent := NewAgent(clientID, serverAddr)
+	agent := NewAgent(cfg.clientID, cfg.serverAddr, cfg.interval)
 	agent.Run(ctx)
 }

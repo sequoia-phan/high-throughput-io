@@ -1,15 +1,15 @@
-.PHONY: build-agent build-server build-rust build clean clean-go clean-rust scp-agent scp-server scp-rust scp-all
+.PHONY: build-agent run-agent build-server build-rust build clean clean-go clean-rust scp-agent scp-server scp-rust scp-all
 
 # Directories
 BIN_DIR := bin/release
 
 # Go agent
 AGENT_BIN := $(BIN_DIR)/grpc-agent
-AGENT_SRC := cmd/agent/main.go
+AGENT_SRC := ./cmd/agent
 
 # Go server (orchestrator)
 SERVER_BIN := $(BIN_DIR)/grpc-server
-SERVER_SRC := cmd/orchestrator/main.go
+SERVER_SRC := ./cmd/orchestrator
 
 # Rust engine (built in place)
 RUST_SRC := rust_engine
@@ -27,6 +27,16 @@ build-agent: $(BIN_DIR)
 	@echo "🔨 Building VM Agent (Static Linux Binary)..."
 	CGO_ENABLED=0 GOOS=linux $(GO_BIN) build -o $(AGENT_BIN) $(AGENT_SRC)
 	@echo "✅ Agent built successfully: $(AGENT_BIN)"
+	@echo ""
+	@echo "▶  Run it (Ctrl+C to stop; full guide: docs/AGENT.md):"
+	@echo "   ./$(AGENT_BIN) -server 192.168.1.60:31099 -id lab-agent-1   # k3s cluster (NodePort)"
+	@echo "   ./$(AGENT_BIN) -server 127.0.0.1:50099                      # local orchestrator"
+	@echo "   ./$(AGENT_BIN) -h                                           # all options"
+	@echo "   make run-agent SERVER=192.168.1.60:31099 ID=lab-agent-1         # build + run"
+
+# Build and run the agent. Optional: SERVER=host:port ID=name INTERVAL=1ms LOG_LEVEL=debug
+run-agent: build-agent
+	./$(AGENT_BIN) $(if $(SERVER),-server $(SERVER)) $(if $(ID),-id $(ID)) $(if $(INTERVAL),-interval $(INTERVAL)) $(if $(LOG_LEVEL),-log-level $(LOG_LEVEL))
 
 # Build Go server (orchestrator) (static Linux binary)
 build-server: $(BIN_DIR)
