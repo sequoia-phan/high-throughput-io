@@ -4,16 +4,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"strings"
 	"sync"
 	"time"
 
-	"io/internal/observability"
+	"github.com/sequoia-phan/high-throughput-io/internal/observability"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -23,21 +21,6 @@ const (
 	defaultRecordTimeout = 2 * time.Second
 	pingCacheTTL         = time.Second
 )
-
-// BatchError reports a WriteBatch failure. Acked records were confirmed with
-// OK by Rust; the record at index Acked (if any) has an uncertain outcome;
-// later records were not sent.
-type BatchError struct {
-	Acked int
-	Op    string // one of the observability.UDSOp* values
-	Err   error
-}
-
-func (e *BatchError) Error() string {
-	return fmt.Sprintf("uds %s failed after %d acknowledged records: %v", e.Op, e.Acked, e.Err)
-}
-
-func (e *BatchError) Unwrap() error { return e.Err }
 
 // UDSEngine sends newline-delimited JSON records to the Rust engine over one
 // persistent Unix socket connection and waits for an OK per record.
@@ -122,6 +105,7 @@ func (u *UDSEngine) WriteBatch(ctx context.Context, logs []LogEntry) error {
 		return u.fail(observability.UDSOpCanceled, 0, err)
 	}
 	if err := u.connectLocked(ctx); err != nil {
+		// connectLocked already counted the dial failure.
 		return &BatchError{Acked: 0, Op: observability.UDSOpDial, Err: err}
 	}
 
@@ -130,46 +114,15 @@ func (u *UDSEngine) WriteBatch(ctx context.Context, logs []LogEntry) error {
 			u.resetLocked()
 			return u.fail(observability.UDSOpCanceled, i, err)
 		}
-
 		data, err := json.Marshal(entry)
 		if err != nil {
+			// Nothing was sent, so the connection is still in a known state.
 			return u.fail(observability.UDSOpMarshal, i, fmt.Errorf("marshal record %d: %w", i, err))
 		}
-		data = append(data, '\n')
-
-		deadline := time.Now().Add(u.recordTimeout)
-		if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-			deadline = d
-		}
-		if err := u.conn.SetDeadline(deadline); err != nil {
+		if op, err := u.exchangeLocked(ctx, append(data, '\n')); err != nil {
 			u.resetLocked()
-			return u.fail(observability.UDSOpWrite, i, fmt.Errorf("set deadline for record %d: %w", i, err))
+			return u.fail(op, i, fmt.Errorf("record %d: %w", i, err))
 		}
-
-		start := time.Now()
-		for written := 0; written < len(data); {
-			n, err := u.conn.Write(data[written:])
-			written += n
-			if err != nil {
-				u.resetLocked()
-				return u.fail(observability.UDSOpWrite, i, fmt.Errorf("write record %d: %w", i, err))
-			}
-			if n == 0 {
-				u.resetLocked()
-				return u.fail(observability.UDSOpWrite, i, fmt.Errorf("write record %d: %w", i, io.ErrShortWrite))
-			}
-		}
-
-		response, err := u.reader.ReadString('\n')
-		if err != nil {
-			u.resetLocked()
-			return u.fail(observability.UDSOpReadAck, i, fmt.Errorf("read ack for record %d: %w", i, err))
-		}
-		if response = strings.TrimSpace(response); response != "OK" {
-			u.resetLocked()
-			return u.fail(observability.UDSOpRejected, i, fmt.Errorf("rust rejected record %d: %s", i, response))
-		}
-		u.metrics.UDSRoundTripDuration.Observe(time.Since(start).Seconds())
 	}
 
 	if err := u.conn.SetDeadline(time.Time{}); err != nil {
@@ -178,6 +131,34 @@ func (u *UDSEngine) WriteBatch(ctx context.Context, logs []LogEntry) error {
 		u.log.Warn("clear socket deadline failed", "error", err.Error())
 	}
 	return nil
+}
+
+// exchangeLocked writes one line and waits for its OK, bounded by the record
+// timeout and ctx's deadline. On failure it returns the operation that failed
+// (an observability.UDSOp* value). Caller holds u.mu and has a connection.
+func (u *UDSEngine) exchangeLocked(ctx context.Context, line []byte) (op string, err error) {
+	deadline := time.Now().Add(u.recordTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	if err := u.conn.SetDeadline(deadline); err != nil {
+		return observability.UDSOpWrite, fmt.Errorf("set deadline: %w", err)
+	}
+
+	start := time.Now()
+	// net.Conn.Write returns an error whenever it writes less than the line.
+	if _, err := u.conn.Write(line); err != nil {
+		return observability.UDSOpWrite, fmt.Errorf("write: %w", err)
+	}
+	response, err := u.reader.ReadString('\n')
+	if err != nil {
+		return observability.UDSOpReadAck, fmt.Errorf("read ack: %w", err)
+	}
+	if response = strings.TrimSpace(response); response != "OK" {
+		return observability.UDSOpRejected, fmt.Errorf("rejected by rust: %s", response)
+	}
+	u.metrics.UDSRoundTripDuration.Observe(time.Since(start).Seconds())
+	return "", nil
 }
 
 // Ping checks that the Rust socket accepts connections, using a separate
@@ -213,14 +194,4 @@ func (u *UDSEngine) Close() error {
 	u.reader = nil
 	u.metrics.UDSConnected.Set(0)
 	return err
-}
-
-// AckedCount returns how many records of a failed batch were acknowledged:
-// BatchError.Acked, or 0 for other errors.
-func AckedCount(err error) int {
-	var be *BatchError
-	if errors.As(err, &be) {
-		return be.Acked
-	}
-	return 0
 }

@@ -1,4 +1,4 @@
-module io
+module github.com/sequoia-phan/high-throughput-io
 
 go 1.26.1
 

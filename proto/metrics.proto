@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package metrics;
 
-option go_package = "io/internal/api";
+option go_package = "github.com/sequoia-phan/high-throughput-io/internal/metricspb";
 
 // The request sent by the VM Agent
 message MetricRequest {
@@ -23,7 +23,7 @@ message MetricResponse {
 service MetricsService {
     // Stream metrics from the VM to the server for high throughput
     rpc StreamMetrics(stream MetricRequest) returns (MetricResponse);
-    
+
     // Single metric upload for simple heartbeats
     rpc UploadMetric(MetricRequest) returns (MetricResponse);
 }

@@ -1,4 +1,4 @@
-package service
+package pipeline
 
 import (
 	"context"
@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"io/internal/observability"
-	"io/internal/observability/obstest"
-	"io/internal/storage"
+	"github.com/sequoia-phan/high-throughput-io/internal/observability"
+	"github.com/sequoia-phan/high-throughput-io/internal/observability/obstest"
+	"github.com/sequoia-phan/high-throughput-io/internal/storage"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -52,7 +52,7 @@ func (f *fakeEngine) total() int {
 func newProcessor(e storage.EngineBridge, batchSize int, interval time.Duration) (*BatchProcessor, *observability.Metrics, *prometheus.Registry) {
 	reg := prometheus.NewRegistry()
 	m := observability.NewMetrics(reg)
-	return NewBatchProcessor(e, batchSize, interval, m, nil), m, reg
+	return NewBatchProcessor(e, Config{BatchSize: batchSize, QueueCapacity: batchSize * 10, FlushInterval: interval}, m, nil), m, reg
 }
 
 func waitFor(t *testing.T, cond func() bool) {

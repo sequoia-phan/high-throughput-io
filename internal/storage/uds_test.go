@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"io/internal/observability"
-	"io/internal/observability/obstest"
+	"github.com/sequoia-phan/high-throughput-io/internal/observability"
+	"github.com/sequoia-phan/high-throughput-io/internal/observability/obstest"
 
 	"github.com/prometheus/client_golang/prometheus"
 )

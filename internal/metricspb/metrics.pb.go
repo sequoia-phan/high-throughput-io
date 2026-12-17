@@ -2,9 +2,9 @@
 // versions:
 // 	protoc-gen-go v1.36.12
 // 	protoc        v3.21.12
-// source: grpc_impl/metrics.proto
+// source: proto/metrics.proto
 
-package api
+package metricspb
 
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
@@ -35,7 +35,7 @@ type MetricRequest struct {
 
 func (x *MetricRequest) Reset() {
 	*x = MetricRequest{}
-	mi := &file_grpc_impl_metrics_proto_msgTypes[0]
+	mi := &file_proto_metrics_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -47,7 +47,7 @@ func (x *MetricRequest) String() string {
 func (*MetricRequest) ProtoMessage() {}
 
 func (x *MetricRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_grpc_impl_metrics_proto_msgTypes[0]
+	mi := &file_proto_metrics_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -60,7 +60,7 @@ func (x *MetricRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MetricRequest.ProtoReflect.Descriptor instead.
 func (*MetricRequest) Descriptor() ([]byte, []int) {
-	return file_grpc_impl_metrics_proto_rawDescGZIP(), []int{0}
+	return file_proto_metrics_proto_rawDescGZIP(), []int{0}
 }
 
 func (x *MetricRequest) GetClientId() string {
@@ -109,7 +109,7 @@ type MetricResponse struct {
 
 func (x *MetricResponse) Reset() {
 	*x = MetricResponse{}
-	mi := &file_grpc_impl_metrics_proto_msgTypes[1]
+	mi := &file_proto_metrics_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -121,7 +121,7 @@ func (x *MetricResponse) String() string {
 func (*MetricResponse) ProtoMessage() {}
 
 func (x *MetricResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_grpc_impl_metrics_proto_msgTypes[1]
+	mi := &file_proto_metrics_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -134,7 +134,7 @@ func (x *MetricResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MetricResponse.ProtoReflect.Descriptor instead.
 func (*MetricResponse) Descriptor() ([]byte, []int) {
-	return file_grpc_impl_metrics_proto_rawDescGZIP(), []int{1}
+	return file_proto_metrics_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *MetricResponse) GetSuccess() bool {
@@ -151,11 +151,11 @@ func (x *MetricResponse) GetErrorMessage() string {
 	return ""
 }
 
-var File_grpc_impl_metrics_proto protoreflect.FileDescriptor
+var File_proto_metrics_proto protoreflect.FileDescriptor
 
-const file_grpc_impl_metrics_proto_rawDesc = "" +
+const file_proto_metrics_proto_rawDesc = "" +
 	"\n" +
-	"\x17grpc_impl/metrics.proto\x12\ametrics\"\xf5\x01\n" +
+	"\x13proto/metrics.proto\x12\ametrics\"\xf5\x01\n" +
 	"\rMetricRequest\x12\x1b\n" +
 	"\tclient_id\x18\x01 \x01(\tR\bclientId\x12\x1c\n" +
 	"\ttimestamp\x18\x02 \x01(\x03R\ttimestamp\x12\x14\n" +
@@ -170,27 +170,27 @@ const file_grpc_impl_metrics_proto_rawDesc = "" +
 	"\rerror_message\x18\x02 \x01(\tR\ferrorMessage2\x95\x01\n" +
 	"\x0eMetricsService\x12B\n" +
 	"\rStreamMetrics\x12\x16.metrics.MetricRequest\x1a\x17.metrics.MetricResponse(\x01\x12?\n" +
-	"\fUploadMetric\x12\x16.metrics.MetricRequest\x1a\x17.metrics.MetricResponseB\x11Z\x0fio/internal/apib\x06proto3"
+	"\fUploadMetric\x12\x16.metrics.MetricRequest\x1a\x17.metrics.MetricResponseB?Z=github.com/sequoia-phan/high-throughput-io/internal/metricspbb\x06proto3"
 
 var (
-	file_grpc_impl_metrics_proto_rawDescOnce sync.Once
-	file_grpc_impl_metrics_proto_rawDescData []byte
+	file_proto_metrics_proto_rawDescOnce sync.Once
+	file_proto_metrics_proto_rawDescData []byte
 )
 
-func file_grpc_impl_metrics_proto_rawDescGZIP() []byte {
-	file_grpc_impl_metrics_proto_rawDescOnce.Do(func() {
-		file_grpc_impl_metrics_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_grpc_impl_metrics_proto_rawDesc), len(file_grpc_impl_metrics_proto_rawDesc)))
+func file_proto_metrics_proto_rawDescGZIP() []byte {
+	file_proto_metrics_proto_rawDescOnce.Do(func() {
+		file_proto_metrics_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_proto_metrics_proto_rawDesc), len(file_proto_metrics_proto_rawDesc)))
 	})
-	return file_grpc_impl_metrics_proto_rawDescData
+	return file_proto_metrics_proto_rawDescData
 }
 
-var file_grpc_impl_metrics_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
-var file_grpc_impl_metrics_proto_goTypes = []any{
+var file_proto_metrics_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
+var file_proto_metrics_proto_goTypes = []any{
 	(*MetricRequest)(nil),  // 0: metrics.MetricRequest
 	(*MetricResponse)(nil), // 1: metrics.MetricResponse
 	nil,                    // 2: metrics.MetricRequest.PayloadEntry
 }
-var file_grpc_impl_metrics_proto_depIdxs = []int32{
+var file_proto_metrics_proto_depIdxs = []int32{
 	2, // 0: metrics.MetricRequest.payload:type_name -> metrics.MetricRequest.PayloadEntry
 	0, // 1: metrics.MetricsService.StreamMetrics:input_type -> metrics.MetricRequest
 	0, // 2: metrics.MetricsService.UploadMetric:input_type -> metrics.MetricRequest
@@ -203,26 +203,26 @@ var file_grpc_impl_metrics_proto_depIdxs = []int32{
 	0, // [0:1] is the sub-list for field type_name
 }
 
-func init() { file_grpc_impl_metrics_proto_init() }
-func file_grpc_impl_metrics_proto_init() {
-	if File_grpc_impl_metrics_proto != nil {
+func init() { file_proto_metrics_proto_init() }
+func file_proto_metrics_proto_init() {
+	if File_proto_metrics_proto != nil {
 		return
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
-			RawDescriptor: unsafe.Slice(unsafe.StringData(file_grpc_impl_metrics_proto_rawDesc), len(file_grpc_impl_metrics_proto_rawDesc)),
+			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_metrics_proto_rawDesc), len(file_proto_metrics_proto_rawDesc)),
 			NumEnums:      0,
 			NumMessages:   3,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
-		GoTypes:           file_grpc_impl_metrics_proto_goTypes,
-		DependencyIndexes: file_grpc_impl_metrics_proto_depIdxs,
-		MessageInfos:      file_grpc_impl_metrics_proto_msgTypes,
+		GoTypes:           file_proto_metrics_proto_goTypes,
+		DependencyIndexes: file_proto_metrics_proto_depIdxs,
+		MessageInfos:      file_proto_metrics_proto_msgTypes,
 	}.Build()
-	File_grpc_impl_metrics_proto = out.File
-	file_grpc_impl_metrics_proto_goTypes = nil
-	file_grpc_impl_metrics_proto_depIdxs = nil
+	File_proto_metrics_proto = out.File
+	file_proto_metrics_proto_goTypes = nil
+	file_proto_metrics_proto_depIdxs = nil
 }

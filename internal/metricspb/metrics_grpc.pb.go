@@ -2,9 +2,9 @@
 // versions:
 // - protoc-gen-go-grpc v1.6.2
 // - protoc             v3.21.12
-// source: grpc_impl/metrics.proto
+// source: proto/metrics.proto
 
-package api
+package metricspb
 
 import (
 	context "context"
@@ -157,5 +157,5 @@ var MetricsService_ServiceDesc = grpc.ServiceDesc{
 			ClientStreams: true,
 		},
 	},
-	Metadata: "grpc_impl/metrics.proto",
+	Metadata: "proto/metrics.proto",
 }

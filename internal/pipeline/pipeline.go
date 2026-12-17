@@ -1,35 +1,46 @@
-package service
+// Package pipeline buffers records in memory and flushes them to the storage
+// engine in batches.
+package pipeline
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"io/internal/observability"
-	"io/internal/storage"
 	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/sequoia-phan/high-throughput-io/internal/observability"
+	"github.com/sequoia-phan/high-throughput-io/internal/storage"
+
 	"github.com/prometheus/client_golang/prometheus"
 )
 
 const (
+	// flushTimeout bounds one flush. Records not acknowledged by then are lost,
+	// so BatchSize x per-record round trip must fit in it.
 	flushTimeout = 5 * time.Second
 	// Readiness fails after this many consecutive failed flushes.
 	unhealthyFlushStreak = 3
 	dropLogInterval      = time.Second
 )
 
+// Config sizes a BatchProcessor. All values must be positive.
+type Config struct {
+	BatchSize     int           // records that trigger a flush
+	QueueCapacity int           // records buffered before Submit drops
+	FlushInterval time.Duration // longest wait before a partial batch is flushed
+}
+
 // BatchProcessor buffers records in a bounded queue and a single worker flushes
 // them to the storage engine in batches (by size or by timer).
 type BatchProcessor struct {
-	storage       storage.EngineBridge
-	buffer        chan storage.LogEntry
-	batchSize     int
-	flushInterval time.Duration
-	metrics       *observability.Metrics
-	log           *slog.Logger
+	cfg     Config
+	storage storage.EngineBridge
+	buffer  chan storage.LogEntry
+	metrics *observability.Metrics
+	log     *slog.Logger
 
 	wg       sync.WaitGroup
 	stopOnce sync.Once
@@ -47,9 +58,9 @@ type BatchProcessor struct {
 	dropsSinceLog  atomic.Int64
 }
 
-// NewBatchProcessor creates a processor whose queue holds batchSize*10 records.
-// metrics and logger may be nil (tests).
-func NewBatchProcessor(engine storage.EngineBridge, batchSize int, flushInterval time.Duration, metrics *observability.Metrics, logger *slog.Logger) *BatchProcessor {
+// NewBatchProcessor creates a processor; call Start to begin flushing. metrics
+// and logger may be nil (tests).
+func NewBatchProcessor(engine storage.EngineBridge, cfg Config, metrics *observability.Metrics, logger *slog.Logger) *BatchProcessor {
 	if metrics == nil {
 		metrics = observability.NewMetrics(prometheus.NewRegistry())
 	}
@@ -57,13 +68,12 @@ func NewBatchProcessor(engine storage.EngineBridge, batchSize int, flushInterval
 		logger = slog.Default()
 	}
 	p := &BatchProcessor{
-		storage:       engine,
-		buffer:        make(chan storage.LogEntry, batchSize*10),
-		batchSize:     batchSize,
-		flushInterval: flushInterval,
-		metrics:       metrics,
-		log:           logger.With("component", "pipeline"),
-		stopChan:      make(chan struct{}),
+		cfg:      cfg,
+		storage:  engine,
+		buffer:   make(chan storage.LogEntry, cfg.QueueCapacity),
+		metrics:  metrics,
+		log:      logger.With("component", "pipeline"),
+		stopChan: make(chan struct{}),
 	}
 	p.runCtx, p.cancelRun = context.WithCancel(context.Background())
 	p.heartbeat.Store(time.Now().UnixNano())
@@ -76,16 +86,16 @@ func (p *BatchProcessor) Start() {
 	p.wg.Add(1)
 	go p.run()
 	p.log.Info("batch worker started",
-		"batch_size", p.batchSize,
-		"flush_interval", p.flushInterval.String(),
+		"batch_size", p.cfg.BatchSize,
+		"flush_interval", p.cfg.FlushInterval.String(),
 		"queue_capacity", cap(p.buffer))
 }
 
 func (p *BatchProcessor) run() {
 	defer p.wg.Done()
 
-	batch := make([]storage.LogEntry, 0, p.batchSize)
-	ticker := time.NewTicker(p.flushInterval)
+	batch := make([]storage.LogEntry, 0, p.cfg.BatchSize)
+	ticker := time.NewTicker(p.cfg.FlushInterval)
 	defer ticker.Stop()
 	lastDropLog := time.Now()
 
@@ -94,7 +104,7 @@ func (p *BatchProcessor) run() {
 		select {
 		case entry := <-p.buffer:
 			batch = append(batch, entry)
-			if len(batch) >= p.batchSize {
+			if len(batch) >= p.cfg.BatchSize {
 				p.flush(p.runCtx, batch, "size")
 				batch = batch[:0]
 			}
@@ -103,19 +113,24 @@ func (p *BatchProcessor) run() {
 				p.flush(p.runCtx, batch, "timer")
 				batch = batch[:0]
 			}
-			if now.Sub(lastDropLog) >= dropLogInterval {
-				if n := p.dropsSinceLog.Swap(0); n > 0 {
-					p.log.Warn("queue full, records dropped",
-						"dropped", n,
-						"interval", now.Sub(lastDropLog).Round(time.Millisecond).String(),
-						"queue_capacity", cap(p.buffer))
-				}
+			if since := now.Sub(lastDropLog); since >= dropLogInterval {
+				p.logDrops(since)
 				lastDropLog = now
 			}
 		case <-p.stopChan:
 			p.drain(batch)
 			return
 		}
+	}
+}
+
+// logDrops summarises the records dropped since the last call, if any.
+func (p *BatchProcessor) logDrops(since time.Duration) {
+	if n := p.dropsSinceLog.Swap(0); n > 0 {
+		p.log.Warn("queue full, records dropped",
+			"dropped", n,
+			"interval", since.Round(time.Millisecond).String(),
+			"queue_capacity", cap(p.buffer))
 	}
 }
 
@@ -127,15 +142,7 @@ func (p *BatchProcessor) drain(batch []storage.LogEntry) {
 	p.log.Info("draining queue before shutdown", "batch", len(batch), "queued", queued)
 	flushed := 0
 	for {
-		for len(batch) < p.batchSize {
-			select {
-			case e := <-p.buffer:
-				batch = append(batch, e)
-				continue
-			default:
-			}
-			break
-		}
+		batch = p.fill(batch)
 		if len(batch) == 0 {
 			p.log.Info("queue drained", "records", flushed)
 			return
@@ -151,6 +158,19 @@ func (p *BatchProcessor) drain(batch []storage.LogEntry) {
 		flushed += len(batch)
 		batch = batch[:0]
 	}
+}
+
+// fill tops batch up to the batch size with queued records, without waiting.
+func (p *BatchProcessor) fill(batch []storage.LogEntry) []storage.LogEntry {
+	for len(batch) < p.cfg.BatchSize {
+		select {
+		case e := <-p.buffer:
+			batch = append(batch, e)
+		default:
+			return batch
+		}
+	}
+	return batch
 }
 
 // Submit enqueues entry without blocking. It returns false, and counts a drop,
@@ -188,10 +208,7 @@ func (p *BatchProcessor) flush(base context.Context, batch []storage.LogEntry, t
 		return
 	}
 
-	acked := storage.AckedCount(err)
-	if acked > len(batch) {
-		acked = len(batch)
-	}
+	acked := min(storage.AckedCount(err), len(batch))
 	failed, discarded := 0, 0
 	if acked < len(batch) {
 		failed = 1 // the in-flight record: outcome uncertain

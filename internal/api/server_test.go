@@ -7,10 +7,12 @@ import (
 	"testing"
 	"time"
 
-	"io/internal/observability"
-	"io/internal/observability/obstest"
-	"io/internal/service"
-	"io/internal/storage"
+	"github.com/sequoia-phan/high-throughput-io/internal/metricspb"
+	"github.com/sequoia-phan/high-throughput-io/internal/observability"
+	"github.com/sequoia-phan/high-throughput-io/internal/observability/obstest"
+	"github.com/sequoia-phan/high-throughput-io/internal/pipeline"
+	"github.com/sequoia-phan/high-throughput-io/internal/presence"
+	"github.com/sequoia-phan/high-throughput-io/internal/storage"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
@@ -38,13 +40,13 @@ func (c *countingEngine) count() int {
 	return c.n
 }
 
-func startServer(t *testing.T) (MetricsServiceClient, *observability.Metrics, *countingEngine) {
+func startServer(t *testing.T) (metricspb.MetricsServiceClient, *observability.Metrics, *countingEngine) {
 	t.Helper()
 	m := observability.NewMetrics(prometheus.NewRegistry())
 	eng := &countingEngine{}
-	p := service.NewBatchProcessor(eng, 100, 10*time.Millisecond, m, nil)
+	p := pipeline.NewBatchProcessor(eng, pipeline.Config{BatchSize: 100, QueueCapacity: 1000, FlushInterval: 10 * time.Millisecond}, m, nil)
 	p.Start()
-	s := NewMetricsServer(p, service.NewHealthTracker(time.Minute, nil), m, nil)
+	s := NewMetricsServer(p, presence.NewTracker(time.Minute, nil), m, nil)
 
 	lis := bufconn.Listen(1 << 20)
 	go s.Serve(lis)
@@ -62,14 +64,14 @@ func startServer(t *testing.T) (MetricsServiceClient, *observability.Metrics, *c
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
-	return NewMetricsServiceClient(conn), m, eng
+	return metricspb.NewMetricsServiceClient(conn), m, eng
 }
 
 func TestUploadMetricRecordsMetrics(t *testing.T) {
 	client, m, eng := startServer(t)
 
 	for i := 0; i < 3; i++ {
-		resp, err := client.UploadMetric(context.Background(), &MetricRequest{ClientId: "vm1", Message: "x"})
+		resp, err := client.UploadMetric(context.Background(), &metricspb.MetricRequest{ClientId: "vm1", Message: "x"})
 		if err != nil || !resp.GetSuccess() {
 			t.Fatalf("UploadMetric: %v %v", resp, err)
 		}
@@ -100,7 +102,7 @@ func TestStreamMetricsEndsWithOK(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 5; i++ {
-		if err := stream.Send(&MetricRequest{ClientId: "vm1"}); err != nil {
+		if err := stream.Send(&metricspb.MetricRequest{ClientId: "vm1"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -125,7 +127,7 @@ func TestUnaryInterceptorCountsErrors(t *testing.T) {
 		return nil, status.Error(codes.Unavailable, "down")
 	})
 	_, _ = ic(context.Background(), nil, info, func(context.Context, any) (any, error) {
-		return &MetricResponse{Success: false, ErrorMessage: "empty request"}, nil
+		return &metricspb.MetricResponse{Success: false, ErrorMessage: "empty request"}, nil
 	})
 
 	if v := obstest.Value(m.GRPCRequestErrors.WithLabelValues("UploadMetric", "Unavailable")); v != 1 {

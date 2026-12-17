@@ -1,4 +1,4 @@
-package main
+package agent
 
 import (
 	"flag"
@@ -15,17 +15,18 @@ const (
 	defaultInterval   = 200 * time.Microsecond
 )
 
-type config struct {
-	clientID   string
-	serverAddr string
-	interval   time.Duration // pause between pushes; 0 = as fast as possible
-	logLevel   string
+// Config holds the agent's settings.
+type Config struct {
+	ClientID   string
+	ServerAddr string
+	Interval   time.Duration // pause between pushes; 0 = as fast as possible
+	LogLevel   string
 }
 
-// loadConfig reads settings from command-line flags and environment
+// LoadConfig reads settings from command-line flags and environment
 // variables. A flag given on the command line wins over the environment
 // variable, which wins over the default.
-func loadConfig(args []string, getenv func(string) string, usageOut io.Writer) (config, error) {
+func LoadConfig(args []string, getenv func(string) string, usageOut io.Writer) (Config, error) {
 	fs := flag.NewFlagSet("grpc-agent", flag.ContinueOnError)
 	fs.SetOutput(usageOut)
 	server := fs.String("server", "", "orchestrator gRPC address host:port (env GRPC_SERVER_ADDR, default "+defaultServerAddr+")")
@@ -37,10 +38,10 @@ func loadConfig(args []string, getenv func(string) string, usageOut io.Writer) (
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
-		return config{}, err
+		return Config{}, err
 	}
 	if fs.NArg() > 0 {
-		return config{}, fmt.Errorf("unexpected arguments: %v", fs.Args())
+		return Config{}, fmt.Errorf("unexpected arguments: %v", fs.Args())
 	}
 
 	pick := func(flagVal, envName, def string) string {
@@ -53,18 +54,18 @@ func loadConfig(args []string, getenv func(string) string, usageOut io.Writer) (
 		return def
 	}
 
-	cfg := config{
-		clientID:   pick(*id, "AGENT_CLIENT_ID", defaultClientID),
-		serverAddr: pick(*server, "GRPC_SERVER_ADDR", defaultServerAddr),
-		logLevel:   pick(*logLevel, "LOG_LEVEL", "info"),
+	cfg := Config{
+		ClientID:   pick(*id, "AGENT_CLIENT_ID", defaultClientID),
+		ServerAddr: pick(*server, "GRPC_SERVER_ADDR", defaultServerAddr),
+		LogLevel:   pick(*logLevel, "LOG_LEVEL", "info"),
 	}
 	// AGENT_SLEEP is the old name of AGENT_INTERVAL; it never took effect
 	// before, but accept it so existing scripts keep working.
 	raw := pick(*interval, "AGENT_INTERVAL", pick("", "AGENT_SLEEP", defaultInterval.String()))
 	d, err := time.ParseDuration(raw)
 	if err != nil || d < 0 {
-		return config{}, fmt.Errorf("invalid interval %q: use a duration such as 1ms, 200us or 0", raw)
+		return Config{}, fmt.Errorf("invalid interval %q: use a duration such as 1ms, 200us or 0", raw)
 	}
-	cfg.interval = d
+	cfg.Interval = d
 	return cfg, nil
 }
