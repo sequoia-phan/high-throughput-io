@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	_ "net/http/pprof" // registers /debug/pprof on http.DefaultServeMux; served only when PPROF_ADDR is set
 	"os"
 	"os/signal"
 	"strconv"
@@ -19,7 +20,8 @@ import (
 )
 
 // ----- flags ---------------------------------------------------------
-// NOTE: declared but not yet applied; the pipeline below uses fixed values.
+// NOTE: BATCH_SIZE / -batch-size is applied (troubleshooting); the flush
+// interval still uses the fixed value below.
 var (
 	batchSizeFlag = flag.Int("batch-size", 20_000, "number of entries that trigger a flush")
 	flushDurFlag  = flag.Duration("flush-interval", 500*time.Millisecond, "max time to wait before flushing a partial batch")
@@ -44,8 +46,9 @@ var (
 
 // ---------------------------------------------------------------------
 
+var batchSize = batchSizeEnv
+
 const (
-	batchSize       = 20000
 	flushInterval   = 50 * time.Millisecond
 	agentTimeout    = 15 * time.Second
 	livenessTimeout = 30 * time.Second
@@ -98,6 +101,18 @@ func run() int {
 	)
 
 	errCh := make(chan error, 2)
+
+	// Opt-in profiling endpoint for troubleshooting (off by default). It uses
+	// http.DefaultServeMux on its own listener, so it is never exposed on the
+	// ops port. Bind it to localhost, e.g. PPROF_ADDR=127.0.0.1:6060.
+	if pprofAddr := os.Getenv("PPROF_ADDR"); pprofAddr != "" {
+		go func() {
+			logger.Warn("pprof enabled", "addr", pprofAddr, "path", "/debug/pprof/")
+			if err := http.ListenAndServe(pprofAddr, nil); err != nil {
+				logger.Error("pprof listener failed", "error", err.Error())
+			}
+		}()
+	}
 
 	opsServer := &http.Server{
 		Addr:              opsAddr,
