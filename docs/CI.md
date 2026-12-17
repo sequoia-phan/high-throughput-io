@@ -9,7 +9,7 @@ A first job (`changes`) looks at which files changed and turns jobs on or off:
 
 | Changed files | Jobs that run |
 |---|---|
-| `cmd/`, `internal/`, `pkg/`, `go.mod`, `go.sum`, `grpc_impl/**/*.proto` | Go tests, image build |
+| `cmd/`, `internal/`, `proto/`, `go.mod`, `go.sum` | Go tests, image build |
 | `rust_engine/src/`, `rust_engine/Cargo.toml`, `rust_engine/Cargo.lock` | Rust tests, image build |
 | `Dockerfile`, `entrypoint.sh`, `.dockerignore` | image build |
 | `monitoring/`, `deployments/`, `scripts/ci/` | config validation |
@@ -32,7 +32,7 @@ To build anyway, for example to pick up a new base image, use **Actions → Go-R
 |---|---|
 | `changes` | decides which jobs run (`dorny/paths-filter`) |
 | `basic` | YAML/JSON syntax of tracked files, `bash -n` on shell scripts, `gofmt` |
-| `test-go` | `go vet ./...`, `go test -race ./...` |
+| `test-go` | `go build ./...`, `go vet ./...`, `go test -race ./...` |
 | `test-rust` | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (cached with `Swatinem/rust-cache`) |
 | `validate-config` | `scripts/ci/validate-config.sh` (below) |
 | `build-and-publish` | Docker build; pushes `ghcr.io/sequoia-phan/high-throughput-io:sha-<commit>` only when publishing |

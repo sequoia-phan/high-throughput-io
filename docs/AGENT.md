@@ -5,6 +5,9 @@ one record per gRPC call to the orchestrator, as fast as the `-interval`
 allows, until you stop it with **Ctrl+C**. Each record ends up as one JSON
 line in the Rust engine's log file.
 
+CPU usage covers the last full second. During the first second it is the
+average since boot.
+
 ```
 grpc-agent ──gRPC──▶ Go orchestrator ──UDS──▶ Rust engine ──▶ logs/app_<date>.log
 ```
@@ -71,7 +74,8 @@ Terminal 2:
 
 The agent waits for each reply before sending the next record, so the rate
 also depends on the round-trip time. Measured with one agent against the
-cluster:
+cluster, before the agent stopped re-reading `/proc/stat` for every record, so
+treat these as approximate:
 
 | `-interval` | records/s |
 |---|---|
