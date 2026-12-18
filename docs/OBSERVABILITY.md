@@ -1,8 +1,7 @@
 # Observability and Operations
 
 This page lists every metric, endpoint, log format and shutdown behaviour the
-backend exposes. The architecture is unchanged: agent → gRPC → Go
-orchestrator → Unix socket → Rust engine → file.
+backend exposes. Settings are in [Configuration](CONFIGURATION.md).
 
 ## Endpoints
 
@@ -43,7 +42,7 @@ Ready only if **all** of these hold:
 
 ```json
 {"status":"ready","checks":{"grpc":"ok","pipeline":"ok","rust_engine":"ok"}}
-{"status":"not_ready","checks":{"grpc":"ok","pipeline":"3 consecutive batch flushes failed: uds rejected failed after 0 acknowledged records: rust rejected record 0: ERR flush: No space left on device","rust_engine":"ok"}}
+{"status":"not_ready","checks":{"grpc":"ok","pipeline":"3 consecutive batch flushes failed: uds rejected failed after 0 acknowledged records: record 0: rejected by rust: ERR flush: No space left on device","rust_engine":"ok"}}
 ```
 
 ### Rust `/healthz` and `/readyz`
@@ -67,7 +66,7 @@ text are never used as labels.
 | `ingest_records_written_total` | counter | – | records acknowledged `OK` by Rust (**end-to-end throughput**) |
 | `ingest_records_failed_total` | counter | – | in-flight records of failed batches (outcome uncertain) |
 | `ingest_queue_depth` | gauge | – | records waiting in the Go queue |
-| `ingest_queue_capacity` | gauge | – | queue capacity (200,000) |
+| `ingest_queue_capacity` | gauge | – | queue capacity (default 200,000) |
 | `ingest_batches_total` | counter | `result` = `success` \| `failure` | batch flushes |
 | `ingest_batch_flush_duration_seconds` | histogram | `result` | time to send a batch and receive every ACK |
 | `ingest_batch_size_records` | histogram | – | records per batch |
@@ -81,8 +80,7 @@ How the record counters add up, for a running process (records still queued are 
 `received = enqueued + dropped{queue_full}` and
 `enqueued = written + failed + dropped{batch_failed} + dropped{shutdown} + queue_depth + current batch`.
 
-**Note:** unary `UploadMetric` still returns `success=true` when the queue is
-full, as before. Those drops appear only in `ingest_records_dropped_total{reason="queue_full"}`.
+**Note:** `UploadMetric` returns `success=true` even when the queue is full. Those drops appear only in `ingest_records_dropped_total{reason="queue_full"}`.
 
 ## Rust metrics (`:9090/metrics`)
 
@@ -98,11 +96,6 @@ full, as before. Those drops appear only in `ingest_records_dropped_total{reason
 | `rust_uds_connections_active` | gauge | – | open UDS client connections (readiness probes appear briefly) |
 | `rust_uds_connections_total` | counter | – | UDS connections accepted |
 | `rust_uds_errors_total` | counter | `op` = `accept` \| `read` \| `reply` | UDS socket errors |
-
-Changed from the previous version: the write and flush failure counters now
-count only their own failure type (before, both increased on either kind of
-failure), and the flush histogram uses finer buckets because flushes take
-microseconds.
 
 ## Useful PromQL
 
@@ -179,25 +172,8 @@ If either process exits on its own, the entrypoint stops the other one and
 exits non-zero so the container is restarted.
 
 With the defaults, a full stop can take up to about 20 s (Go) plus 2 × 10 s
-(Rust) in the worst case. Kubernetes' default `terminationGracePeriodSeconds`
-is 30 s, so in a pathological case Kubernetes can SIGKILL before Rust finishes.
-In normal operation both stop in well under a second.
-
-## Configuration (environment)
-
-| Variable | Process | Default |
-|---|---|---|
-| `GRPC_ADDR` | orchestrator | `0.0.0.0:50099` |
-| `OPS_HTTP_ADDR` | orchestrator | `0.0.0.0:8080` |
-| `RUST_SOCKET_PATH` | orchestrator, Rust, entrypoint | `/tmp/io_rust_engine.sock` |
-| `SHUTDOWN_TIMEOUT` | orchestrator | `20s` |
-| `LOG_LEVEL` | orchestrator, agent | `info` |
-| `RUST_METRICS_ADDR` | Rust | `0.0.0.0:9090` |
-| `RUST_SHUTDOWN_GRACE_SECS` | Rust | `10` |
-| `RUST_LOG_LEVEL` | Rust | `info` |
-
-The orchestrator and the entrypoint now read `RUST_SOCKET_PATH` too, so one
-variable changes the socket path everywhere.
+(Rust) in the worst case. The Deployment allows 45 s before Kubernetes kills the
+pod. Raise `terminationGracePeriodSeconds` if you raise these limits.
 
 ## Kubernetes, Prometheus and Grafana
 

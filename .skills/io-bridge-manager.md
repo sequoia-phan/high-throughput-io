@@ -1,37 +1,26 @@
-# Skill: IO Bridge Manager
+# Skill: Go-to-Rust bridge
 
-This document serves as a machine-readable skill for AI agents managing the communication bridge between the Go Orchestrator and the Rust Storage Engine.
+Guidance for AI agents changing the link between the orchestrator and the
+storage engine. Background: `docs/architecture/arc42.md`, section 6.
 
-## Contextual Knowledge
-- **Communication Protocol**: The system uses Unix Domain Sockets (UDS) for IPC.
-- **Socket Path**: `/tmp/io_rust_engine.sock`
-- **Data Format**: Line-delimited JSON.
-- **Schema**: `LogEntry` (contains client_id, timestamp, level, message, and optional payload).
+## Where things are
 
-## Key File Mapping
-- **Go Side (The Client)**: `internal/storage/rust_engine.go` (Currently contains MockRustEngine; needs implementation of the UDS client).
-- **Rust Side (The Server)**: `rust_engine/src/main.rs` (Implements the `UnixListener` and the background `BufWriter`).
+- **Client (Go):** `internal/storage/uds.go`; record model in `internal/storage/storage.go`.
+- **Server (Rust):** `rust_engine/src/conn.rs` (protocol) and `writer.rs` (file).
+- **Socket:** `RUST_SOCKET_PATH`, default `/tmp/io_rust_engine.sock`, read by both processes and `entrypoint.sh`.
 
-## Operational Procedures
+## Rules
 
-### 1. Debugging Connection Issues
-When a "Connection Refused" or "Socket Not Found" error occurs:
-1. Verify the Rust engine is running (`make run-rust`).
-2. Check if the socket file exists at `/tmp/io_rust_engine.sock`.
-3. Check Rust logs in `rust_engine/logs/` for permission errors during socket binding.
+- One JSON object per line, ending in `\n`. Rust answers every line, in order, with `OK` or `ERR <reason>`.
+- Rust answers `OK` only after the line is written and flushed.
+- Never reuse a connection after a failed exchange: a late answer would be matched to the wrong record.
+- `BatchError.Acked` must be exact. The pipeline's loss counters depend on it.
+- New record fields must be optional in Rust (`#[serde(default)]`).
 
-### 2. Modifying the Log Schema
-If a field is added to the logs:
-1. Update the `LogEntry` struct in `internal/storage/rust_engine.go`.
-2. Update the `LogEntry` struct in `rust_engine/src/main.rs`.
-3. Ensure the field is marked as `#[serde(default)]` in Rust if it is optional to prevent parsing failures.
+## Debugging
 
-### 3. Performance Tuning
-To increase throughput:
-1. **Buffer Size**: Modify `BufWriter::with_capacity` in `rust_engine/src/main.rs`.
-2. **Channel Depth**: Adjust the `mpsc::channel` capacity in the Rust `main` function.
-3. **Flush Interval**: Adjust `interval(Duration::from_secs(1))` to balance between durability and performance.
+1. `curl 127.0.0.1:8080/readyz` shows whether Go can reach the socket.
+2. `curl 127.0.0.1:9090/readyz` shows whether Rust can write, and the last error.
+3. `ingest_uds_failures_total{op=...}` shows which step fails.
 
-## Guardrails
-- **Never** change the socket path in one language without updating the other.
-- **Always** ensure JSON output from Go ends with a newline (`\n`), as the Rust engine uses `read_line`.
+Check changes with `make test`, then `make run-local` and `make run-agent`.

@@ -1,0 +1,217 @@
+# Architecture: High-Throughput I/O
+
+This follows the [arc42](https://arc42.org) outline. It describes what the code
+does today; known gaps are in section 11.
+
+## 1. Introduction and goals
+
+The system collects small records from many hosts and appends them to a file. It
+exists to study burst ingestion, batching, Unix sockets and buffered disk I/O.
+
+| Quality goal | What it means here |
+|---|---|
+| Absorb bursts | gRPC handlers never wait for the disk; a bounded queue sits in between |
+| Visible loss | every lost record is counted, with a reason |
+| Clean shutdown | on SIGTERM, everything already queued reaches the file, within a deadline |
+| Operable | health endpoints, metrics and JSON logs in both processes |
+
+Durability against crashes is **not** a goal of the current design.
+
+## 2. Constraints
+
+- Linux only: the agent reads `/proc`, and the processes talk over a Unix socket.
+- The orchestrator and the engine must share a filesystem for the socket, so they run in one container.
+- The deployment target is a homelab k3s cluster on amd64 nodes.
+
+## 3. Context and scope
+
+```mermaid
+flowchart LR
+    agents["Agents<br/>on monitored hosts"] -->|"push records, gRPC"| sys["High-Throughput I/O"]
+    prom["Prometheus"] -->|"scrape /metrics"| sys
+    k8s["Kubernetes"] -->|"probe /healthz, /readyz"| sys
+    sys -->|"append"| vol[("Log volume")]
+```
+
+| Interface | Contract |
+|---|---|
+| gRPC `metrics.MetricsService`, port 50099 | [`proto/metrics.proto`](../../proto/metrics.proto) |
+| HTTP, ports 8080 (Go) and 9090 (Rust) | [Observability](../OBSERVABILITY.md) |
+| Log file | one JSON object per line: `client_id`, `timestamp` (Unix seconds from the bundled agent), `level`, `message`, optional `payload` |
+
+There is no interface for reading records back.
+
+## 4. Solution strategy
+
+- **Separate receiving from writing.** Handlers put records in a bounded Go channel. One worker moves them to the engine.
+- **Drop rather than block.** When the queue is full, new records are dropped and counted.
+- **Acknowledge each record.** The engine answers `OK` only after the record is written to the file, so the orchestrator knows exactly how much of a failed batch was stored.
+- **One writer.** A single Rust task owns the file, so lines never interleave.
+
+## 5. Building blocks
+
+```mermaid
+flowchart TB
+    subgraph host["Monitored host"]
+        agent["internal/agent"]
+    end
+    subgraph container["Container"]
+        subgraph go["Go orchestrator"]
+            api["internal/api<br/>gRPC service"]
+            pipe["internal/pipeline<br/>queue and batch worker"]
+            uds["internal/storage<br/>socket client"]
+            pres["internal/presence<br/>agent online/offline"]
+            api --> pipe --> uds
+            api --> pres
+        end
+        subgraph rust["Rust engine"]
+            conn["conn.rs<br/>one task per client"]
+            writer["writer.rs<br/>single writer task"]
+            conn -->|"channel, 50,000"| writer
+        end
+        uds -->|"Unix socket"| conn
+    end
+    agent -->|"gRPC"| api
+    writer --> file[("logs/app_DATE.log")]
+```
+
+| Go package | Responsibility |
+|---|---|
+| `cmd/agent`, `cmd/orchestrator` | entry points: load settings, handle signals, set the exit code |
+| `internal/agent` | sample CPU and memory, push records, reconnect |
+| `internal/orchestrator` | settings, wiring, startup and shutdown order |
+| `internal/api` | gRPC handlers and request metrics |
+| `internal/pipeline` | bounded queue, batching, loss accounting, drain |
+| `internal/storage` | record model, `EngineBridge` interface, Unix socket client |
+| `internal/presence` | logs when an agent connects, goes quiet for 15 s, or returns |
+| `internal/observability` | metrics, logger, health endpoints |
+| `internal/metricspb` | generated from `proto/metrics.proto`; do not edit |
+
+| Rust module | Responsibility |
+|---|---|
+| `main.rs` | startup, accept loop, shutdown order |
+| `config.rs` | settings from the environment |
+| `conn.rs` | socket protocol and record validation |
+| `writer.rs` | append, flush and acknowledge; fsync on shutdown |
+| `state.rs`, `http.rs` | health state and the HTTP endpoints |
+| `metrics.rs`, `logging.rs` | Prometheus metrics and JSON logs |
+
+## 6. Runtime view
+
+### A record's path
+
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant G as gRPC handler
+    participant Q as Queue and worker
+    participant R as Rust connection
+    participant W as Rust writer
+    A->>G: UploadMetric(record)
+    G->>Q: Submit (drops if full)
+    G-->>A: success=true
+    Note over Q: flush at 20,000 records or every 50 ms
+    loop each record in the batch
+        Q->>R: JSON line
+        R->>W: validated line
+        W->>W: write and flush (no fsync)
+        W-->>R: result
+        R-->>Q: OK or ERR reason
+    end
+```
+
+The agent's reply comes before the record is stored, and is `success=true` even
+when the queue was full. `StreamMetrics` feeds the same queue; the bundled agent
+does not use it.
+
+### Socket protocol
+
+The orchestrator keeps one connection open. It sends one JSON line, then waits
+for `OK` or `ERR <reason>` before sending the next. Each exchange is limited to
+2 s, and a whole flush to 5 s.
+
+If an exchange fails, the connection is closed and the batch is abandoned:
+
+| Records | Outcome | Counted as |
+|---|---|---|
+| before the failure | stored | `ingest_records_written_total` |
+| the one in flight | unknown | `ingest_records_failed_total` |
+| after it | lost | `ingest_records_dropped_total{reason="batch_failed"}` |
+
+Nothing is retried. The next flush reconnects.
+
+### Shutdown
+
+The orchestrator stops first and drains its queue into the engine; then the
+engine drains, flushes and fsyncs. The steps and deadlines are in
+[Observability](../OBSERVABILITY.md#graceful-shutdown).
+
+## 7. Deployment view
+
+One pod with one container runs `entrypoint.sh`, which starts the engine, waits
+for its socket, starts the orchestrator and supervises both. If either dies, the
+container exits and Kubernetes restarts it. Logs go to a persistent volume.
+See [Deployment](../DEPLOYMENT.md).
+
+The deployment runs one replica and uses the `Recreate` strategy, so a rollout
+has a short gap in which agents cannot connect.
+
+## 8. Cross-cutting concepts
+
+- **Configuration:** environment variables, with flags for some Go settings. Invalid orchestrator and agent values stop the process at startup. See [Configuration](../CONFIGURATION.md).
+- **Metrics:** labels come from small fixed sets. Client IDs and error texts are never labels.
+- **Logging:** one JSON object per line on stdout, with nothing per record at `info`.
+- **Backpressure:** the engine slows the batch worker, the queue fills, and new records are dropped. Agents are not told to slow down.
+- **Security:** no TLS, authentication or rate limit on gRPC. The container runs as a non-root user.
+
+## 9. Architecture decisions
+
+These choices are visible in the code, but the reasons were not recorded at the
+time. Record new decisions as numbered files in `docs/architecture/decisions/`.
+
+| Decision | Consequence |
+|---|---|
+| Two processes joined by a Unix socket | each can be changed alone; costs a round trip and JSON encoding per record |
+| One record in flight | exact accounting after a failure; caps throughput at 1 / round trip |
+| Drop when the queue is full | handlers stay fast; records are lost under sustained overload |
+| Flush per record, fsync only on shutdown | survives a process crash, but not a power loss |
+| Images deployed by digest, from Git | the running version is always visible in Git |
+
+## 10. Quality requirements
+
+| Scenario | Expected |
+|---|---|
+| SIGTERM with records queued | all stored within `SHUTDOWN_TIMEOUT` (20 s), or the remainder counted as `shutdown` drops |
+| Engine unreachable | readiness fails; flushing resumes by itself once the engine is back |
+| Disk write fails | the record is answered `ERR`; engine readiness fails until a write succeeds |
+| Batch worker stuck for over 30 s | liveness fails and Kubernetes restarts the pod |
+
+The first is covered by `TestShutdownDrainsQueue` in `internal/orchestrator`.
+
+## 11. Risks and technical debt
+
+| # | Risk | Severity | Direction |
+|---|---|---|---|
+| 1 | **A full batch cannot finish in time.** At about 0.45 ms per record, 20,000 records need 9 s, but a flush is cut off at 5 s and the rest is lost. This starts when arrivals exceed about 2,000 records/s. | High | lower `BATCH_SIZE` to about 2,000 and set `QUEUE_CAPACITY` explicitly, because it otherwise shrinks too |
+| 2 | **The log file grows without limit.** It is named at startup and never rotated. At 2,000 records/s of about 100 bytes, that is roughly 18 GB a day against a 2 Gi volume request, which `local-path` does not normally enforce. | High | rotate by size and date, and delete old files |
+| 3 | **Throughput is capped near 2,000 records/s** by waiting for each acknowledgement, not by CPU. | High | send ahead while reading acknowledgements in order, and group writes in the engine |
+| 4 | **Drops are invisible to the sender.** `UploadMetric` reports success when the queue is full. | High | return `RESOURCE_EXHAUSTED` and make the agent back off |
+| 5 | **Failed batches are not retried.** | Medium | requeue unacknowledged records, accepting a possible duplicate |
+| 6 | **gRPC is open to the network** through a NodePort, with no TLS or authentication. | Medium | TLS plus a token, or a network policy |
+| 7 | **No alerts.** Alertmanager is disabled and no rules exist. | Medium | alert on drops, failed flushes, disk usage and CPU throttling |
+| 8 | **Agent records are never forgotten.** `presence` keeps one entry per client ID for the life of the process. | Low | evict entries that have been offline for long |
+
+The ~0.45 ms round trip and the 2,000 records/s ceiling were measured on one
+machine on 2026-12-06. Measure again on your own hardware.
+
+## 12. Glossary
+
+| Term | Meaning |
+|---|---|
+| Record | one log entry sent by an agent |
+| Batch | records flushed together by the worker; still sent one by one |
+| Flush (Go) | sending a batch to the engine |
+| Flush (Rust) | handing buffered bytes to the operating system; not an fsync |
+| Acknowledged | the engine answered `OK`: written to the file, not necessarily on physical disk |
+| Drop | a record the system knows it lost |
+| Engine | the Rust process |

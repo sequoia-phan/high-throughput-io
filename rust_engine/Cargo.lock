@@ -298,7 +298,6 @@ name = "rust_engine"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "lazy_static",
  "prometheus",
  "serde",
  "serde_json",

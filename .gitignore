@@ -5,10 +5,6 @@ rust_engine/target/
 rust_engine/logs/
 
 # Go build binaries
-/cmd/*/orchestrator
-/cmd/*/worker
-/cmd/*/ioctl
-/cmd/*/benchmark
 *.exe
 
 # Env / local config
@@ -25,5 +21,3 @@ rust_engine/logs/
 Important.md
 *INGESTION*
 *PROJECT_CONTEXT*
-
-docs/

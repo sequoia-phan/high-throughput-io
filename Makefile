@@ -1,117 +1,85 @@
-.PHONY: build-agent run-agent build-server build-rust build clean clean-go clean-rust scp-agent scp-server scp-rust scp-all
-
-# Directories
-BIN_DIR := bin/release
-
-# Go agent
-AGENT_BIN := $(BIN_DIR)/grpc-agent
-AGENT_SRC := ./cmd/agent
-
-# Go server (orchestrator)
-SERVER_BIN := $(BIN_DIR)/grpc-server
-SERVER_SRC := ./cmd/orchestrator
-
-# Rust engine (built in place)
-RUST_SRC := rust_engine
+BIN_DIR     := bin/release
+AGENT_BIN   := $(BIN_DIR)/grpc-agent
+SERVER_BIN  := $(BIN_DIR)/grpc-server
 RUST_TARGET := x86_64-unknown-linux-musl
+RUST_BIN    := rust_engine/target/$(RUST_TARGET)/release/rust_engine
+MODULE      := github.com/sequoia-phan/high-throughput-io
 
-# Go binary path (adjust if necessary)
-GO_BIN ?= go
+GO_BIN   ?= go
+GO_BUILD := CGO_ENABLED=0 GOOS=linux $(GO_BIN) build
 
-# Ensure bin/release directory exists
-$(BIN_DIR):
-	mkdir -p $@
+.DEFAULT_GOAL := help
+.PHONY: help build build-go build-agent build-server build-rust run-local run-agent \
+        test test-go test-rust lint fmt proto validate-config \
+        clean clean-go clean-rust scp-agent scp-server scp-rust scp-all
 
-# Build Go agent (static Linux binary)
-build-agent: $(BIN_DIR)
-	@echo "🔨 Building VM Agent (Static Linux Binary)..."
-	CGO_ENABLED=0 GOOS=linux $(GO_BIN) build -o $(AGENT_BIN) $(AGENT_SRC)
-	@echo "✅ Agent built successfully: $(AGENT_BIN)"
-	@echo ""
-	@echo "▶  Run it (Ctrl+C to stop; full guide: docs/AGENT.md):"
-	@echo "   ./$(AGENT_BIN) -server 192.168.1.60:31099 -id lab-agent-1   # k3s cluster (NodePort)"
-	@echo "   ./$(AGENT_BIN) -server 127.0.0.1:50099                      # local orchestrator"
-	@echo "   ./$(AGENT_BIN) -h                                           # all options"
-	@echo "   make run-agent SERVER=192.168.1.60:31099 ID=lab-agent-1         # build + run"
+help: ## List the targets
+	@grep -hE '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F ':.*## ' '{printf "  %-16s %s\n", $$1, $$2}'
 
-# Build and run the agent. Optional: SERVER=host:port ID=name INTERVAL=1ms LOG_LEVEL=debug
-run-agent: build-agent
+##@ Build (static Linux binaries)
+build: build-go build-rust ## Build everything
+build-go: build-agent build-server ## Build the agent and the orchestrator
+
+build-agent: ## Build bin/release/grpc-agent
+	$(GO_BUILD) -o $(AGENT_BIN) ./cmd/agent
+	@echo "Run it: ./$(AGENT_BIN) -server 127.0.0.1:50099   (guide: docs/AGENT.md)"
+
+build-server: ## Build bin/release/grpc-server (the orchestrator)
+	$(GO_BUILD) -o $(SERVER_BIN) ./cmd/orchestrator
+
+build-rust: ## Build the Rust engine (needs the musl target)
+	cd rust_engine && cargo build --release --locked --target $(RUST_TARGET)
+
+##@ Run
+run-local: ## Build and run the engine and orchestrator until Ctrl+C
+	scripts/run-local.sh
+
+run-agent: build-agent ## Build and run the agent: SERVER=host:port ID=name INTERVAL=1ms LOG_LEVEL=debug
 	./$(AGENT_BIN) $(if $(SERVER),-server $(SERVER)) $(if $(ID),-id $(ID)) $(if $(INTERVAL),-interval $(INTERVAL)) $(if $(LOG_LEVEL),-log-level $(LOG_LEVEL))
 
-# Build Go server (orchestrator) (static Linux binary)
-build-server: $(BIN_DIR)
-	@echo "🔨 Building gRPC Server (Static Linux Binary)..."
-	CGO_ENABLED=0 GOOS=linux $(GO_BIN) build -o $(SERVER_BIN) $(SERVER_SRC)
-	@echo "✅ Server built successfully: $(SERVER_BIN)"
+##@ Check
+test: test-go test-rust ## Run all tests
+test-go: ## Run the Go tests with the race detector
+	$(GO_BIN) test -race ./...
+test-rust: ## Run the Rust tests
+	cd rust_engine && cargo test --locked
 
-# Build Rust engine (statically linked via musl)
-build-rust:
-	@echo "🔨 Building Rust Engine (statically linked via musl)..."
-	cd $(RUST_SRC) && cargo build --release --target $(RUST_TARGET)
-	@echo "✅ Rust engine built successfully: $(RUST_SRC)/target/$(RUST_TARGET)/release/rust_engine"
+lint: ## Run the same format and lint checks as CI
+	@test -z "$$(gofmt -l cmd internal)" || { echo "run 'make fmt' on:"; gofmt -l cmd internal; exit 1; }
+	$(GO_BIN) build -o /dev/null ./...
+	$(GO_BIN) vet ./...
+	cd rust_engine && cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings
 
-# Build Go server and agent
-build-go: build-agent build-server
-	@echo "🎉 Build complete:"
-	@echo "   Go agent:   $(AGENT_BIN)"
-	@echo "   Go server:  $(SERVER_BIN)"
+fmt: ## Format Go and Rust code
+	gofmt -w cmd internal
+	cd rust_engine && cargo fmt
 
-# Build all components
-build: build-agent build-server build-rust
-	@echo "🎉 Build complete:"
-	@echo "   Go agent:   $(AGENT_BIN)"
-	@echo "   Go server:  $(SERVER_BIN)"
-	@echo "   Rust engine: $(RUST_SRC)/target/$(RUST_TARGET)/release/rust_engine"
+validate-config: ## Validate manifests, Helm values and dashboards (needs docker, helm)
+	scripts/ci/validate-config.sh
 
-# Clean Go binaries (only Go binaries in bin/)
+proto: ## Regenerate internal/metricspb from proto/metrics.proto
+	protoc --go_out=. --go_opt=module=$(MODULE) \
+	  --go-grpc_out=. --go-grpc_opt=module=$(MODULE) proto/metrics.proto
+
+##@ Clean
+clean: clean-go clean-rust ## Remove all build output
 clean-go:
-	@echo "🧹 Cleaning Go binaries..."
 	rm -rf bin
-	@echo "✅ Cleaned bin directory"
-
-# Clean Rust build artifacts
 clean-rust:
-	@echo "🧹 Cleaning Rust build artifacts..."
-	cd $(RUST_SRC) && cargo clean
-	@echo "✅ Cleaned Rust target directory"
+	cd rust_engine && cargo clean
 
-# Clean all generated binaries
-clean: clean-go clean-rust
-	@echo "✅ All cleaned"
-
-
-# SCP configuration (override via environment or command line)
-SCP_KEY  ?=  # e.g., ~/.ssh/id_rsa
-SCP_USER ?=  # e.g., ubuntu
-SCP_HOST ?=  # e.g., 192.168.1.100
-SCP_DEST ?=  # e.g., /home/ubuntu/deploy
-
-# Helper to build scp command if variables are set
+##@ Copy binaries: make scp-agent SCP_HOST=... SCP_USER=... SCP_DEST=... SCP_KEY=...
 define scp-cmd
-	if [ -n "$(SCP_KEY)" -a -n "$(SCP_USER)" -a -n "$(SCP_HOST)" -a -n "$(SCP_DEST)" ]; then \
-		scp -i "$(SCP_KEY)" "$(1)" "$(SCP_USER)@$(SCP_HOST):$(SCP_DEST)/"; \
-	else \
-		@echo "⚠️  SCP variables not fully set. Set SCP_KEY, SCP_USER, SCP_HOST, SCP_DEST to use scp targets."; \
-		exit 1; \
-	fi
+	@test -n "$(SCP_KEY)" && test -n "$(SCP_USER)" && test -n "$(SCP_HOST)" && test -n "$(SCP_DEST)" || \
+	  { echo "set SCP_KEY, SCP_USER, SCP_HOST and SCP_DEST"; exit 1; }
+	scp -i "$(SCP_KEY)" $(1) "$(SCP_USER)@$(SCP_HOST):$(SCP_DEST)/"
 endef
 
-# SCP agent binary
-scp-agent: build-agent
-	@echo "📤 Copying Go agent to remote host..."
+scp-agent: build-agent ## Copy the agent to a host
 	$(call scp-cmd,$(AGENT_BIN))
-
-# SCP server binary
-scp-server: build-server
-	@echo "📤 Copying Go server to remote host..."
+scp-server: build-server ## Copy the orchestrator to a host
 	$(call scp-cmd,$(SERVER_BIN))
-
-# SCP rust binary
-scp-rust: build-rust
-	@echo "📤 Copying Rust engine to remote host..."
+scp-rust: build-rust ## Copy the Rust engine to a host
 	$(call scp-cmd,$(RUST_BIN))
-
-# SCP all binaries
-scp-all: build
-	@echo "📤 Copying all binaries to remote host..."
+scp-all: build ## Copy all three binaries to a host
 	$(call scp-cmd,$(AGENT_BIN) $(SERVER_BIN) $(RUST_BIN))

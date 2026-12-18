@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
-use tokio::fs::OpenOptions;
+use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::{mpsc, oneshot};
 
@@ -47,26 +47,7 @@ pub async fn run_writer(path: PathBuf, mut rx: mpsc::Receiver<PendingLog>, state
     while let Some(pending) = rx.recv().await {
         metrics::RUST_WRITER_QUEUE_DEPTH.set(rx.len() as i64);
 
-        let result = match writer.write_all(pending.line.as_bytes()).await {
-            Err(e) => {
-                metrics::RUST_DISK_WRITE_FAILURES_TOTAL.inc();
-                Err(format!("write: {e}"))
-            }
-            Ok(()) => {
-                let started = Instant::now();
-                match writer.flush().await {
-                    Ok(()) => {
-                        metrics::RUST_DISK_FLUSH_DURATION.observe(started.elapsed().as_secs_f64());
-                        Ok(())
-                    }
-                    Err(e) => {
-                        metrics::RUST_DISK_FLUSH_FAILURES_TOTAL.inc();
-                        Err(format!("flush: {e}"))
-                    }
-                }
-            }
-        };
-
+        let result = append(&mut writer, &pending.line).await;
         match result {
             Ok(()) => {
                 metrics::RUST_WRITE_BYTES_TOTAL.inc_by(pending.line.len() as u64);
@@ -102,6 +83,21 @@ pub async fn run_writer(path: PathBuf, mut rx: mpsc::Receiver<PendingLog>, state
             "flush_error": f.err().map(|e| e.to_string()), "sync_error": s.err().map(|e| e.to_string())),
     }
     state.writer_alive.store(false, Ordering::SeqCst);
+}
+
+/// Writes one line and flushes it to the file (no fsync), counting failures.
+async fn append(writer: &mut BufWriter<File>, line: &str) -> Result<(), String> {
+    if let Err(e) = writer.write_all(line.as_bytes()).await {
+        metrics::RUST_DISK_WRITE_FAILURES_TOTAL.inc();
+        return Err(format!("write: {e}"));
+    }
+    let started = Instant::now();
+    if let Err(e) = writer.flush().await {
+        metrics::RUST_DISK_FLUSH_FAILURES_TOTAL.inc();
+        return Err(format!("flush: {e}"));
+    }
+    metrics::RUST_DISK_FLUSH_DURATION.observe(started.elapsed().as_secs_f64());
+    Ok(())
 }
 
 #[cfg(test)]

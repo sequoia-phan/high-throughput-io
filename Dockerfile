@@ -14,7 +14,6 @@ RUN go mod download
 # monitoring config, the Rust engine) do not invalidate this layer's cache.
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
-COPY pkg/ ./pkg/
 
 # Build Go agent and server (statically linked)
 RUN CGO_ENABLED=0 GOOS=linux go build -o /bin/grpc-agent ./cmd/agent
