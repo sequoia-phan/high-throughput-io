@@ -36,9 +36,10 @@ docker run --rm -p 50099:50099 -p 8080:8080 -p 9090:9090 high-throughput-io
 
 ## Know before you rely on it
 
-- **Records can be lost.** A full queue, a failed batch or a crash drops records, and the agent is still told the push succeeded.
+- **A crash can lose up to 20,000 queued records**, because a push is confirmed once it is queued, not stored. A full queue, a slow engine or a full disk makes agents wait instead.
+- **A record can be stored twice** if a delivery fails at the wrong moment.
 - **Throughput tops out at roughly 2,000 records/s**, because every record waits for its own acknowledgement.
-- **The log file is never rotated or deleted.** It grows until the disk is full.
+- **Old logs are deleted.** Files rotate daily and at 100 MB; the oldest go once the total nears 1,500 MB.
 - **gRPC has no TLS or authentication.** Keep it on a trusted network.
 
 Causes and fixes: [Risks and technical debt](docs/architecture/arc42.md#11-risks-and-technical-debt).

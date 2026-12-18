@@ -62,11 +62,12 @@ text are never used as labels.
 | `ingest_grpc_request_duration_seconds` | histogram | `method` | handler latency; for `StreamMetrics`, the whole stream |
 | `ingest_records_received_total` | counter | – | records received by the handlers |
 | `ingest_records_enqueued_total` | counter | – | records accepted into the queue |
-| `ingest_records_dropped_total` | counter | `reason` = `queue_full` \| `batch_failed` \| `shutdown` | records that never reached Rust |
+| `ingest_records_dropped_total` | counter | `reason` = `queue_full` \| `shutdown` | `queue_full`: refused, and the sender was told to retry (not a loss). `shutdown`: **lost**, not delivered before the deadline |
 | `ingest_records_written_total` | counter | – | records acknowledged `OK` by Rust (**end-to-end throughput**) |
-| `ingest_records_failed_total` | counter | – | in-flight records of failed batches (outcome uncertain) |
+| `ingest_records_failed_total` | counter | – | invalid records discarded because Rust can never store them |
+| `ingest_records_retried_total` | counter | – | records queued for another attempt after a failed flush; one record can count several times |
 | `ingest_queue_depth` | gauge | – | records waiting in the Go queue |
-| `ingest_queue_capacity` | gauge | – | queue capacity (default 200,000) |
+| `ingest_queue_capacity` | gauge | – | queue capacity (default 20,000) |
 | `ingest_batches_total` | counter | `result` = `success` \| `failure` | batch flushes |
 | `ingest_batch_flush_duration_seconds` | histogram | `result` | time to send a batch and receive every ACK |
 | `ingest_batch_size_records` | histogram | – | records per batch |
@@ -78,9 +79,12 @@ text are never used as labels.
 
 How the record counters add up, for a running process (records still queued are not yet counted):
 `received = enqueued + dropped{queue_full}` and
-`enqueued = written + failed + dropped{batch_failed} + dropped{shutdown} + queue_depth + current batch`.
+`enqueued = written + failed + dropped{shutdown} + queue_depth + current batch`.
 
-**Note:** `UploadMetric` returns `success=true` even when the queue is full. Those drops appear only in `ingest_records_dropped_total{reason="queue_full"}`.
+When the queue is full, `UploadMetric` returns `RESOURCE_EXHAUSTED` and
+`StreamMetrics` pauses reading. A retried record counts as received each time.
+Use `ingest_records_dropped_total{reason="shutdown"}` plus
+`ingest_records_failed_total` to measure loss.
 
 ## Rust metrics (`:9090/metrics`)
 
@@ -89,8 +93,9 @@ How the record counters add up, for a running process (records still queued are 
 | `rust_write_bytes_total` | counter | – | bytes written and flushed |
 | `rust_records_written_total` | counter | – | records written and flushed (each answered `OK`) |
 | `rust_disk_flush_duration_seconds` | histogram | – | successful flush latency (buckets 10 µs–1 s) |
-| `rust_disk_write_failures_total` | counter | – | failed writes into the buffer, including records rejected because the file could not be opened |
+| `rust_disk_write_failures_total` | counter | – | failed writes, including records rejected because no log file could be opened |
 | `rust_disk_flush_failures_total` | counter | – | failed flushes |
+| `rust_log_files_deleted_total` | counter | – | old log files deleted to stay within the size limit |
 | `rust_invalid_logs_total` | counter | – | lines rejected as invalid JSON |
 | `rust_writer_queue_depth` | gauge | – | records waiting for the disk writer |
 | `rust_uds_connections_active` | gauge | – | open UDS client connections (readiness probes appear briefly) |
@@ -133,7 +138,7 @@ Levels are set by `LOG_LEVEL` (Go) and `RUST_LOG_LEVEL` (Rust): `debug`,
 Per-batch success, per-push agent logs and UDS connect/disconnect are logged
 at `debug`. Repeated failures are rate-limited:
 
-- queue-full drops are summarised at most once a second (`"queue full, records dropped"`, with a count);
+- refused records are summarised at most once a second (`"queue full, records refused"`, with a count);
 - disk-write failures are logged on the first failure and then every 1000th;
 - agent offline/online is logged only when it changes.
 
@@ -141,9 +146,10 @@ Example messages to search for:
 
 | Message | Meaning |
 |---|---|
-| `batch flush failed` | a batch did not get every ACK; see `acked`, `discarded`, `error` |
+| `batch flush failed` | a batch did not get every ACK; see `acked`, `to_retry`, `discarded`, `error` |
 | `batch flush recovered` | first success after failures |
-| `queue full, records dropped` | the Go queue overflowed |
+| `queue full, records refused` | the Go queue is full; senders were told to retry |
+| `deleted old log file to stay within the size limit` | log retention removed data |
 | `closed rust engine connection after error` | UDS connection reset; the next flush reconnects |
 | `disk write failed` / `disk writes recovered` | Rust file I/O errors |
 | `agent offline: no push received` | an agent stopped pushing for 15 s |

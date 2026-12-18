@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -108,25 +109,97 @@ func TestFlushBySizeAndTimer(t *testing.T) {
 	}
 }
 
-func TestFlushFailureAccounting(t *testing.T) {
-	e := &fakeEngine{err: &storage.BatchError{Acked: 2, Op: observability.UDSOpRejected, Err: errors.New("ERR disk full")}}
+// scriptedEngine fails its first calls with errs, then accepts everything.
+type scriptedEngine struct {
+	fakeEngine
+	errs []error
+}
+
+func (e *scriptedEngine) WriteBatch(ctx context.Context, logs []storage.LogEntry) error {
+	e.mu.Lock()
+	var err error
+	if len(e.errs) > 0 {
+		err, e.errs = e.errs[0], e.errs[1:]
+	}
+	e.mu.Unlock()
+	if err != nil {
+		logs = logs[:storage.AckedCount(err)]
+	}
+	_ = e.fakeEngine.WriteBatch(ctx, logs)
+	return err
+}
+
+func (e *scriptedEngine) stored() []int64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out []int64
+	for _, b := range e.batches {
+		for _, r := range b {
+			out = append(out, r.TimeStamp)
+		}
+	}
+	return out
+}
+
+func TestFailedBatchIsRetriedFromFirstUnacknowledged(t *testing.T) {
+	e := &scriptedEngine{errs: []error{
+		&storage.BatchError{Acked: 2, Op: observability.UDSOpRejected, Err: errors.New("ERR disk full")},
+		errors.New("engine down"),
+	}}
 	p, m, _ := newProcessor(e, 5, time.Hour)
 	p.Start()
 	defer p.Stop(context.Background())
 
-	for i := 0; i < 5; i++ {
-		p.Submit(storage.LogEntry{})
+	for i := range 5 {
+		p.Submit(storage.LogEntry{TimeStamp: int64(i)})
 	}
-	waitFor(t, func() bool { return obstest.Value(m.Batches.WithLabelValues("failure")) == 1 })
+	waitFor(t, func() bool { return obstest.Value(m.RecordsWritten) == 5 })
 
-	if v := obstest.Value(m.RecordsWritten); v != 2 {
-		t.Errorf("written = %v, want 2 acked", v)
+	if got := e.stored(); !slices.Equal(got, []int64{0, 1, 2, 3, 4}) {
+		t.Errorf("stored %v, want every record once and in order", got)
+	}
+	if v := obstest.Value(m.RecordsRetried); v != 6 {
+		t.Errorf("retried = %v, want 6 (3 records, twice)", v)
+	}
+	if v := obstest.Value(m.RecordsFailed); v != 0 {
+		t.Errorf("failed = %v, want 0", v)
+	}
+}
+
+func TestInvalidRecordIsDiscardedAndRestDelivered(t *testing.T) {
+	e := &scriptedEngine{errs: []error{
+		&storage.BatchError{Acked: 1, Op: observability.UDSOpRejected, Err: storage.ErrInvalidRecord},
+	}}
+	p, m, _ := newProcessor(e, 4, time.Hour)
+	p.Start()
+	defer p.Stop(context.Background())
+
+	for i := range 4 {
+		p.Submit(storage.LogEntry{TimeStamp: int64(i)})
+	}
+	waitFor(t, func() bool { return obstest.Value(m.RecordsWritten) == 3 })
+	if got := e.stored(); !slices.Equal(got, []int64{0, 2, 3}) {
+		t.Errorf("stored %v, want all but the invalid record 1", got)
 	}
 	if v := obstest.Value(m.RecordsFailed); v != 1 {
-		t.Errorf("failed = %v, want 1 in-flight", v)
+		t.Errorf("failed = %v, want 1", v)
 	}
-	if v := obstest.Value(m.RecordsDropped.WithLabelValues("batch_failed")); v != 2 {
-		t.Errorf("batch_failed drops = %v, want 2", v)
+}
+
+func TestSubmitWaitBlocksUntilSpace(t *testing.T) {
+	p, _, _ := newProcessor(&fakeEngine{}, 1, time.Hour) // capacity 10, worker not started
+	for range 10 {
+		p.Submit(storage.LogEntry{})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := p.SubmitWait(ctx, storage.LogEntry{}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("full queue: got %v, want a deadline error", err)
+	}
+	p.Start()
+	defer p.Stop(context.Background())
+	if err := p.SubmitWait(context.Background(), storage.LogEntry{}); err != nil {
+		t.Fatalf("once the worker runs: %v", err)
 	}
 }
 
@@ -136,11 +209,9 @@ func TestReadinessFailsAfterConsecutiveFailures(t *testing.T) {
 	p.Start()
 	defer p.Stop(context.Background())
 
-	for i := 0; i < unhealthyFlushStreak; i++ {
-		p.Submit(storage.LogEntry{})
-	}
+	p.Submit(storage.LogEntry{}) // retried until the engine recovers
 	waitFor(t, func() bool {
-		return obstest.Value(m.Batches.WithLabelValues("failure")) == unhealthyFlushStreak
+		return obstest.Value(m.Batches.WithLabelValues("failure")) >= unhealthyFlushStreak
 	})
 	err := p.ReadinessCheck(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "boom") {
@@ -150,7 +221,6 @@ func TestReadinessFailsAfterConsecutiveFailures(t *testing.T) {
 	e.mu.Lock()
 	e.err = nil
 	e.mu.Unlock()
-	p.Submit(storage.LogEntry{})
 	waitFor(t, func() bool { return obstest.Value(m.Batches.WithLabelValues("success")) == 1 })
 	if err := p.ReadinessCheck(context.Background()); err != nil {
 		t.Fatalf("readiness should recover after a success: %v", err)
@@ -190,7 +260,7 @@ func TestStopDeadlineCountsShutdownDrops(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	_ = p.Stop(ctx)
-	waitFor(t, func() bool { return obstest.Value(m.RecordsDropped.WithLabelValues("shutdown")) > 0 })
+	waitFor(t, func() bool { return obstest.Value(m.RecordsDropped.WithLabelValues("shutdown")) == 6 })
 }
 
 func TestHeartbeatAdvances(t *testing.T) {

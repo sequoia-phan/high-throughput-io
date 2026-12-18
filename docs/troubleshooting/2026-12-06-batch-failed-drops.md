@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-06 (incident at 02:26 UTC / 09:26 browser time)
 - **Branch:** `troubleshooting`, merged to `main` in PR #10
-- **Status:** root cause found and reproduced locally; fixes proposed, not implemented
+- **Status:** loss fixed on 2026-12-18 (section 7); the throughput ceiling remains
 
 ## 1. Symptom
 
@@ -83,7 +83,7 @@ That's about **260 µs of CPU per received record**. Unary RPCs carrying one tin
 The scripts rely on two orchestrator settings (see `docs/CONFIGURATION.md`):
 
 - **`PPROF_ADDR`:** turns on `/debug/pprof/` on its own listener. It's off by default and never on the ops port.
-- **`BATCH_SIZE`:** the default is 20000.
+- **`BATCH_SIZE`:** the default was 20000 at the time and is now 2000.
 
 ```bash
 make build-agent
@@ -141,3 +141,26 @@ A sensible order: **C now** (config, stops the loss loop), then **A + B** (raise
 | Batch size | `sum(rate(ingest_batch_size_records_sum[1m])) / sum(rate(ingest_batch_size_records_count[1m]))` | Batches growing toward 20,000 is the early warning. |
 | Per-record round trip | `histogram_quantile(0.99, sum by (le)(rate(ingest_uds_roundtrip_duration_seconds_bucket[1m])))` | The ceiling is ≈ 1 / round trip. |
 | CPU throttling | `rate(container_cpu_cfs_throttled_periods_total{namespace="ingestion",container="ingestion"}[1m]) / rate(container_cpu_cfs_periods_total{namespace="ingestion",container="ingestion"}[1m])` | Above ~5% means the CPU limit is shaping latency. |
+
+## 7. Resolution (2026-12-18)
+
+Implemented from section 5:
+
+- **C, batch size:** the default is 2,000, and the queue has its own size (20,000).
+- **D, retry:** unacknowledged records are sent again instead of discarded. `batch_failed` no longer exists.
+- **E, honest errors:** a full queue answers `RESOURCE_EXHAUSTED`, and the agent waits and re-sends the same record.
+
+A and B (the throughput ceiling), F and G are still open.
+
+**Check:** old and new versions ran side by side, each with 5 agents at
+`-interval 0` for 20 s. The engine was paused for 80 ms of every 100 ms, to
+imitate CPU throttling.
+
+| | Told "accepted" | Stored | Lost |
+|---|---|---|---|
+| Before | 210,833 | 126,143 | **84,690 (40.2%)** |
+| After | 63,004 | 63,004 | **0** |
+
+The new version accepts fewer records because agents are slowed to what the
+engine can store. In a second test the engine froze for 8 s: the old version lost
+113 records; the new one lost none and stored 3 twice.

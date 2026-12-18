@@ -164,6 +164,17 @@ func TestWriteBatchRejected(t *testing.T) {
 	}
 }
 
+func TestWriteBatchInvalidRecordIsPermanent(t *testing.T) {
+	for reply, permanent := range map[string]bool{"ERR invalid log entry": true, "ERR flush: no space": false} {
+		f := newFakeRust(t, func(int) string { return reply })
+		e, _ := newEngine(f.path)
+		if err := e.WriteBatch(context.Background(), entries(1)); errors.Is(err, ErrInvalidRecord) != permanent {
+			t.Errorf("%q: got %v, want permanent=%v", reply, err, permanent)
+		}
+		e.Close()
+	}
+}
+
 func TestWriteBatchConnectionClosed(t *testing.T) {
 	f := newFakeRust(t, func(int) string { return "" })
 	e, m := newEngine(f.path)

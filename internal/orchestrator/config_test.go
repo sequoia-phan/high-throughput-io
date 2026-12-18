@@ -20,7 +20,7 @@ func TestLoadConfigDefaults(t *testing.T) {
 	want := Config{
 		GRPCAddr: "0.0.0.0:50099", OpsAddr: "0.0.0.0:8080", SocketPath: "/tmp/io_rust_engine.sock",
 		LogLevel: "info", ShutdownTimeout: 20 * time.Second,
-		Pipeline: pipeline.Config{BatchSize: 20_000, QueueCapacity: 200_000, FlushInterval: 50 * time.Millisecond},
+		Pipeline: pipeline.Config{BatchSize: 2_000, QueueCapacity: 20_000, FlushInterval: 50 * time.Millisecond},
 	}
 	if cfg != want {
 		t.Fatalf("got %+v, want %+v", cfg, want)
@@ -39,10 +39,10 @@ func TestLoadConfigPrecedence(t *testing.T) {
 	}
 }
 
-func TestLoadConfigQueueFollowsBatchSize(t *testing.T) {
+func TestLoadConfigQueueIsIndependentOfBatchSize(t *testing.T) {
 	cfg, err := load(nil, map[string]string{"BATCH_SIZE": "30"})
-	if err != nil || cfg.Pipeline.QueueCapacity != 300 {
-		t.Fatalf("queue capacity = %d, %v; want 300", cfg.Pipeline.QueueCapacity, err)
+	if err != nil || cfg.Pipeline.QueueCapacity != 20_000 {
+		t.Fatalf("queue capacity = %d, %v; want 20000", cfg.Pipeline.QueueCapacity, err)
 	}
 }
 

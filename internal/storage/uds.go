@@ -20,6 +20,10 @@ const (
 	defaultDialTimeout   = 2 * time.Second
 	defaultRecordTimeout = 2 * time.Second
 	pingCacheTTL         = time.Second
+
+	// Rust's reply to a line it can never store (rust_engine/src/conn.rs).
+	// Any other ERR reply, such as a full disk, may succeed later.
+	invalidReply = "ERR invalid log entry"
 )
 
 // UDSEngine sends newline-delimited JSON records to the Rust engine over one
@@ -117,7 +121,7 @@ func (u *UDSEngine) WriteBatch(ctx context.Context, logs []LogEntry) error {
 		data, err := json.Marshal(entry)
 		if err != nil {
 			// Nothing was sent, so the connection is still in a known state.
-			return u.fail(observability.UDSOpMarshal, i, fmt.Errorf("marshal record %d: %w", i, err))
+			return u.fail(observability.UDSOpMarshal, i, fmt.Errorf("%w: marshal record %d: %v", ErrInvalidRecord, i, err))
 		}
 		if op, err := u.exchangeLocked(ctx, append(data, '\n')); err != nil {
 			u.resetLocked()
@@ -154,7 +158,9 @@ func (u *UDSEngine) exchangeLocked(ctx context.Context, line []byte) (op string,
 	if err != nil {
 		return observability.UDSOpReadAck, fmt.Errorf("read ack: %w", err)
 	}
-	if response = strings.TrimSpace(response); response != "OK" {
+	if response = strings.TrimSpace(response); response == invalidReply {
+		return observability.UDSOpRejected, fmt.Errorf("%w: rejected by rust: %s", ErrInvalidRecord, response)
+	} else if response != "OK" {
 		return observability.UDSOpRejected, fmt.Errorf("rejected by rust: %s", response)
 	}
 	u.metrics.UDSRoundTripDuration.Observe(time.Since(start).Seconds())

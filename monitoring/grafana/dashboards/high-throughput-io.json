@@ -260,8 +260,8 @@
     },
     {
       "type": "stat",
-      "title": "Records dropped (range)",
-      "description": "Records that never reached Rust over the selected time range (all reasons).",
+      "title": "Records lost (range)",
+      "description": "Accepted records that were lost over the selected time range: undelivered at shutdown, or invalid. Refused records (queue_full) are not losses: the sender keeps them.",
       "id": 5,
       "datasource": {
         "type": "prometheus",
@@ -279,7 +279,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(increase(ingest_records_dropped_total[$__range]))",
+          "expr": "sum(increase(ingest_records_dropped_total{reason!=\"queue_full\"}[$__range])) + sum(increase(ingest_records_failed_total[$__range]))",
           "legendFormat": "dropped",
           "refId": "A",
           "range": false,
@@ -695,8 +695,8 @@
     },
     {
       "type": "timeseries",
-      "title": "Dropped records by reason",
-      "description": "queue_full: Go queue overflow. batch_failed: discarded after a failed batch. shutdown: undelivered at shutdown deadline.",
+      "title": "Refused and lost records by reason",
+      "description": "queue_full: refused, the sender retries (overload, not loss). shutdown: lost, undelivered at the shutdown deadline.",
       "id": 13,
       "datasource": {
         "type": "prometheus",
@@ -995,7 +995,7 @@
             "uid": "prometheus"
           },
           "expr": "sum(rate(ingest_records_failed_total[$__rate_interval]))",
-          "legendFormat": "records in failed batches",
+          "legendFormat": "invalid records discarded",
           "refId": "B",
           "range": true
         }
