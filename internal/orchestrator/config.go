@@ -24,6 +24,7 @@ type Config struct {
 	OpsAddr         string // /metrics, /healthz, /readyz
 	SocketPath      string // Rust engine Unix socket
 	LogLevel        string
+	PprofAddr       string // empty: profiling off
 	ShutdownTimeout time.Duration
 	Pipeline        pipeline.Config
 }
@@ -59,6 +60,7 @@ func LoadConfig(args []string, getenv func(string) string, usageOut io.Writer) (
 		OpsAddr:    pick("", "OPS_HTTP_ADDR", "0.0.0.0:8080"),
 		SocketPath: pick("", "RUST_SOCKET_PATH", "/tmp/io_rust_engine.sock"),
 		LogLevel:   pick("", "LOG_LEVEL", "info"),
+		PprofAddr:  getenv("PPROF_ADDR"),
 	}
 	var err error
 	if cfg.ShutdownTimeout, err = positiveDuration("SHUTDOWN_TIMEOUT", pick("", "SHUTDOWN_TIMEOUT", "20s")); err != nil {

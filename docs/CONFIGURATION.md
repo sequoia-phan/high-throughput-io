@@ -16,6 +16,7 @@ every variable with its default, but nothing loads that file automatically.
 | `FLUSH_INTERVAL` | `-flush-interval` | `50ms` | longest wait before a partial batch is flushed |
 | `SHUTDOWN_TIMEOUT` | | `20s` | limit for a graceful stop |
 | `LOG_LEVEL` | | `info` | `debug`, `info`, `warn` or `error` |
+| `PPROF_ADDR` | | off | serve Go profiling at `/debug/pprof/` on this address; use localhost, e.g. `127.0.0.1:6060` |
 
 Sizes must be positive whole numbers and durations need a unit (`50ms`, `20s`).
 Any other value stops the process with exit code 2.

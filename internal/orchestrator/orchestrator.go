@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/pprof"
 	"time"
 
 	"github.com/sequoia-phan/high-throughput-io/internal/api"
@@ -43,7 +44,29 @@ func Run(ctx context.Context, cfg Config, logger *slog.Logger) error {
 		_ = opsLis.Close()
 		return fmt.Errorf("grpc listen: %w", err)
 	}
+	if cfg.PprofAddr != "" {
+		startPprof(cfg.PprofAddr, logger)
+	}
 	return serve(ctx, cfg, logger, grpcLis, opsLis)
+}
+
+// startPprof serves /debug/pprof/ on its own listener, never on the ops port,
+// for troubleshooting. Bind it to localhost, e.g. PPROF_ADDR=127.0.0.1:6060.
+// A failure is logged and does not stop the orchestrator.
+func startPprof(addr string, logger *slog.Logger) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		logger.Warn("pprof enabled", "addr", addr, "path", "/debug/pprof/")
+		if err := srv.ListenAndServe(); err != nil {
+			logger.Error("pprof listener failed", "error", err.Error())
+		}
+	}()
 }
 
 func serve(ctx context.Context, cfg Config, logger *slog.Logger, grpcLis, opsLis net.Listener) error {

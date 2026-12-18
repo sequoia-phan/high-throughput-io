@@ -1,7 +1,7 @@
 # Investigation: 4K `batch_failed` drops and the ~2K req/s ceiling
 
 - **Date:** 2026-12-06 (incident at 02:26 UTC / 09:26 browser time)
-- **Branch:** `troubleshooting` (local only)
+- **Branch:** `troubleshooting`, merged to `main` in PR #10
 - **Status:** root cause found and reproduced locally; fixes proposed, not implemented
 
 ## 1. Symptom
@@ -80,10 +80,10 @@ That's about **260 µs of CPU per received record**. Unary RPCs carrying one tin
 
 ## 4. Reproduce it locally
 
-These scripts exist only on this branch. The changes they rely on, in `cmd/orchestrator/main.go`:
+The scripts rely on two orchestrator settings (see `docs/CONFIGURATION.md`):
 
 - **`PPROF_ADDR`:** turns on `/debug/pprof/` on its own listener. It's off by default and never on the ops port.
-- **`BATCH_SIZE`:** now applied. Before, it was declared but unused; the default is still 20000.
+- **`BATCH_SIZE`:** the default is 20000.
 
 ```bash
 make build-agent
