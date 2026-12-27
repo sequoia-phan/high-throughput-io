@@ -44,6 +44,13 @@ pub static RUST_DISK_FLUSH_FAILURES_TOTAL: LazyLock<IntCounter> = LazyLock::new(
     )
     .unwrap()
 });
+pub static RUST_LOG_FILES_DELETED_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "rust_log_files_deleted_total",
+        "Old log files deleted to stay within the total size limit"
+    )
+    .unwrap()
+});
 pub static RUST_INVALID_LOGS_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
     register_int_counter!(
         "rust_invalid_logs_total",
@@ -83,6 +90,7 @@ pub fn init() {
     LazyLock::force(&RUST_DISK_FLUSH_DURATION);
     LazyLock::force(&RUST_DISK_WRITE_FAILURES_TOTAL);
     LazyLock::force(&RUST_DISK_FLUSH_FAILURES_TOTAL);
+    LazyLock::force(&RUST_LOG_FILES_DELETED_TOTAL);
     LazyLock::force(&RUST_INVALID_LOGS_TOTAL);
     LazyLock::force(&RUST_WRITER_QUEUE_DEPTH);
     LazyLock::force(&RUST_UDS_CONNECTIONS_ACTIVE);

@@ -263,7 +263,11 @@ jobs:
   promote-image:
     name: Promote image to homelab
     needs: [changes, build-and-publish]
-    if: needs.changes.outputs.publish == 'true' && needs.build-and-publish.result == 'success'
+    # !cancelled() is required: without a status function GitHub also skips this
+    # job when a test job further up was skipped (e.g. a Go-only change).
+    if: >-
+      !cancelled() && needs.changes.outputs.publish == 'true' &&
+      needs.build-and-publish.result == 'success'
     runs-on: ubuntu-latest
 
     permissions:

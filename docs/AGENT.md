@@ -156,10 +156,11 @@ To check the data arrived on the server side:
 |---|---|---|
 | `tcp probe failed: server not accepting connections` | nothing is listening at `-server` | address and port; is the pod running (`kubectl -n ingestion get pods`)? Locally, is `scripts/run-local.sh` running? The agent retries every 5 s. |
 | `grpc handshake failed: tcp open but http2/grpc not ready` | the port is open but isn't the gRPC server | wrong port (e.g. 8080 or 9090 instead of 50099/31099) |
+| `server queue is full, slowing down` | the server cannot store records as fast as they arrive | nothing is lost: the agent waits (10 ms up to 1 s) and sends the same record again. If it lasts, check `ingest_queue_depth` and the engine |
 | `push failed, reconnecting` | a call failed or took over 2 s | orchestrator logs: `kubectl -n ingestion logs deploy/high-throughput-io` |
 | `grpc-agent: invalid interval "..."` | bad `-interval` / `AGENT_INTERVAL` value | use a Go duration: `1ms`, `200us`, `0` |
 | `flag provided but not defined` | unknown flag | `./bin/release/grpc-agent -h` |
 
-Records the server accepted but couldn't queue are counted as drops on the
-server, not in the agent. See `ingest_records_dropped_total` in
+A successful push means the record is queued, not yet stored. Losses after that
+point are counted on the server; see `ingest_records_dropped_total` in
 `docs/OBSERVABILITY.md`.

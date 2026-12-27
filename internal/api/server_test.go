@@ -118,6 +118,19 @@ func TestStreamMetricsEndsWithOK(t *testing.T) {
 	}
 }
 
+func TestUploadMetricReportsFullQueue(t *testing.T) {
+	m := observability.NewMetrics(prometheus.NewRegistry())
+	p := pipeline.NewBatchProcessor(&countingEngine{}, pipeline.Config{BatchSize: 1, QueueCapacity: 1, FlushInterval: time.Hour}, m, nil) // not started
+	s := NewMetricsServer(p, presence.NewTracker(time.Minute, nil), m, nil)
+
+	if _, err := s.UploadMetric(context.Background(), &metricspb.MetricRequest{}); err != nil {
+		t.Fatalf("first record: %v", err)
+	}
+	if _, err := s.UploadMetric(context.Background(), &metricspb.MetricRequest{}); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("full queue: got %v, want ResourceExhausted", err)
+	}
+}
+
 func TestUnaryInterceptorCountsErrors(t *testing.T) {
 	m := observability.NewMetrics(prometheus.NewRegistry())
 	ic := UnaryMetricsInterceptor(m)

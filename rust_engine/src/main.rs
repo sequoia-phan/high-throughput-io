@@ -8,12 +8,13 @@ mod logging;
 mod config;
 mod conn;
 mod http;
+mod logfile;
 mod metrics;
 mod state;
 mod writer;
 
-use chrono::Local;
 use config::Config;
+use logfile::LogFiles;
 use state::AppState;
 use std::{error::Error, fs, path::Path, sync::Arc, sync::atomic::Ordering, time::Duration};
 use tokio::{
@@ -39,6 +40,7 @@ async fn run(cfg: Config) -> Result<(), Box<dyn Error>> {
     let socket = cfg.socket_path.display().to_string();
     log_info!("starting rust engine",
         "socket": socket, "log_dir": cfg.log_dir.display().to_string(), "http_addr": cfg.http_addr,
+        "log_file_max_bytes": cfg.log_limits.max_file_bytes, "log_total_max_bytes": cfg.log_limits.max_total_bytes,
         "writer_queue_capacity": WRITER_QUEUE_CAPACITY, "shutdown_grace_secs": cfg.shutdown_grace.as_secs());
 
     metrics::init();
@@ -56,12 +58,9 @@ async fn run(cfg: Config) -> Result<(), Box<dyn Error>> {
 
     start_http(&cfg.http_addr, state.clone()).await;
 
-    // The file is named once, at startup; it is not rotated at midnight.
-    let log_file = cfg
-        .log_dir
-        .join(format!("app_{}.log", Local::now().format("%Y-%m-%d")));
+    let files = LogFiles::new(cfg.log_dir.clone(), cfg.log_limits);
     let (tx, rx) = mpsc::channel::<PendingLog>(WRITER_QUEUE_CAPACITY);
-    let writer_task = tokio::spawn(writer::run_writer(log_file, rx, state.clone()));
+    let writer_task = tokio::spawn(writer::run_writer(files, rx, state.clone()));
 
     let listener = UnixListener::bind(&cfg.socket_path)?;
     state.listener_ready.store(true, Ordering::SeqCst);

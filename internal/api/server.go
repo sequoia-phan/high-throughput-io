@@ -15,6 +15,8 @@ import (
 	"github.com/sequoia-phan/high-throughput-io/internal/storage"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // MetricsServer implements MetricsService and owns the gRPC server.
@@ -60,29 +62,31 @@ func toEntry(req *metricspb.MetricRequest) storage.LogEntry {
 	}
 }
 
-// ingest counts one record, marks its sender as seen and hands it to the
-// pipeline. A full queue drops the record; that is visible only in
-// ingest_records_dropped_total, not to the caller.
-func (s *MetricsServer) ingest(req *metricspb.MetricRequest) {
+// receive counts one record and marks its sender as seen.
+func (s *MetricsServer) receive(req *metricspb.MetricRequest) {
 	s.metrics.RecordsReceived.Inc()
 	if req.ClientId != "" {
 		s.agents.MarkSeen(req.ClientId)
 	}
-	s.pipeline.Submit(toEntry(req))
 }
 
-// UploadMetric enqueues one record. It reports success once the record is
-// handed to the pipeline, even if the queue was full and it was dropped.
+// UploadMetric enqueues one record. Success means the record is queued, not
+// yet stored. A full queue returns ResourceExhausted: the record was not taken
+// and the sender should retry it later.
 func (s *MetricsServer) UploadMetric(ctx context.Context, req *metricspb.MetricRequest) (*metricspb.MetricResponse, error) {
 	if req == nil {
 		return &metricspb.MetricResponse{Success: false, ErrorMessage: "empty request"}, nil
 	}
-	s.ingest(req)
+	s.receive(req)
+	if !s.pipeline.Submit(toEntry(req)) {
+		return nil, status.Error(codes.ResourceExhausted, "ingest queue is full, retry later")
+	}
 	return &metricspb.MetricResponse{Success: true}, nil
 }
 
 // StreamMetrics enqueues every record of a client stream and replies once the
-// client closes its side.
+// client closes its side. A full queue pauses reading, and gRPC flow control
+// then slows the sender down.
 func (s *MetricsServer) StreamMetrics(stream grpc.ClientStreamingServer[metricspb.MetricRequest, metricspb.MetricResponse]) error {
 	for {
 		req, err := stream.Recv()
@@ -92,7 +96,10 @@ func (s *MetricsServer) StreamMetrics(stream grpc.ClientStreamingServer[metricsp
 		if err != nil {
 			return err
 		}
-		s.ingest(req)
+		s.receive(req)
+		if err := s.pipeline.SubmitWait(stream.Context(), toEntry(req)); err != nil {
+			return status.FromContextError(err).Err()
+		}
 	}
 }
 

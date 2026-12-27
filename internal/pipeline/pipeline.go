@@ -18,18 +18,21 @@ import (
 )
 
 const (
-	// flushTimeout bounds one flush. Records not acknowledged by then are lost,
-	// so BatchSize x per-record round trip must fit in it.
+	// flushTimeout bounds one flush; what was not acknowledged by then is
+	// retried. BatchSize x per-record round trip should fit in it.
 	flushTimeout = 5 * time.Second
 	// Readiness fails after this many consecutive failed flushes.
 	unhealthyFlushStreak = 3
 	dropLogInterval      = time.Second
+	// Pause between delivery attempts; doubles while nothing gets through.
+	minRetryDelay = 100 * time.Millisecond
+	maxRetryDelay = 2 * time.Second
 )
 
 // Config sizes a BatchProcessor. All values must be positive.
 type Config struct {
 	BatchSize     int           // records that trigger a flush
-	QueueCapacity int           // records buffered before Submit drops
+	QueueCapacity int           // records buffered before Submit refuses more
 	FlushInterval time.Duration // longest wait before a partial batch is flushed
 }
 
@@ -56,6 +59,7 @@ type BatchProcessor struct {
 	failureStreak  atomic.Int64
 	lastFlushError atomic.Value // string
 	dropsSinceLog  atomic.Int64
+	lastDropLog    time.Time // used only by the worker
 }
 
 // NewBatchProcessor creates a processor; call Start to begin flushing. metrics
@@ -94,52 +98,85 @@ func (p *BatchProcessor) Start() {
 func (p *BatchProcessor) run() {
 	defer p.wg.Done()
 
-	batch := make([]storage.LogEntry, 0, p.cfg.BatchSize)
+	buf := make([]storage.LogEntry, 0, p.cfg.BatchSize)
+	batch := buf
 	ticker := time.NewTicker(p.cfg.FlushInterval)
 	defer ticker.Stop()
-	lastDropLog := time.Now()
+	p.lastDropLog = time.Now()
 
 	for {
-		p.heartbeat.Store(time.Now().UnixNano())
+		p.beat()
+		trigger := ""
 		select {
 		case entry := <-p.buffer:
 			batch = append(batch, entry)
 			if len(batch) >= p.cfg.BatchSize {
-				p.flush(p.runCtx, batch, "size")
-				batch = batch[:0]
+				trigger = "size"
 			}
-		case now := <-ticker.C:
+		case <-ticker.C:
 			if len(batch) > 0 {
-				p.flush(p.runCtx, batch, "timer")
-				batch = batch[:0]
-			}
-			if since := now.Sub(lastDropLog); since >= dropLogInterval {
-				p.logDrops(since)
-				lastDropLog = now
+				trigger = "timer"
 			}
 		case <-p.stopChan:
 			p.drain(batch)
 			return
 		}
+		if trigger == "" {
+			continue
+		}
+		if rest := p.deliver(batch, trigger); len(rest) > 0 {
+			p.drain(rest) // only a stop request interrupts delivery
+			return
+		}
+		batch = buf
 	}
 }
 
-// logDrops summarises the records dropped since the last call, if any.
-func (p *BatchProcessor) logDrops(since time.Duration) {
-	if n := p.dropsSinceLog.Swap(0); n > 0 {
-		p.log.Warn("queue full, records dropped",
-			"dropped", n,
-			"interval", since.Round(time.Millisecond).String(),
-			"queue_capacity", cap(p.buffer))
+// beat marks the worker as alive and summarises drops at most once per
+// dropLogInterval. Only the worker calls it.
+func (p *BatchProcessor) beat() {
+	now := time.Now()
+	p.heartbeat.Store(now.UnixNano())
+	if since := now.Sub(p.lastDropLog); since >= dropLogInterval {
+		p.lastDropLog = now
+		if n := p.dropsSinceLog.Swap(0); n > 0 {
+			p.log.Warn("queue full, records refused",
+				"dropped", n,
+				"interval", since.Round(time.Millisecond).String(),
+				"queue_capacity", cap(p.buffer))
+		}
 	}
 }
 
-// drain flushes the current batch and everything still queued, until the
-// queue is empty or the stop context expires.
+// deliver flushes batch, retrying what was not acknowledged until nothing is
+// left. Meanwhile new records wait in the queue, and Submit refuses them once
+// it is full. It returns the undelivered records if Stop is called.
+func (p *BatchProcessor) deliver(batch []storage.LogEntry, trigger string) []storage.LogEntry {
+	delay := minRetryDelay
+	for {
+		rest := p.flush(p.runCtx, batch, trigger)
+		if len(rest) == 0 {
+			return nil
+		}
+		if len(rest) < len(batch) {
+			delay = minRetryDelay // some progress
+		}
+		p.beat()
+		select {
+		case <-time.After(delay):
+		case <-p.stopChan:
+			return rest
+		}
+		batch, trigger = rest, "retry"
+		delay = min(2*delay, maxRetryDelay)
+	}
+}
+
+// drain delivers batch and everything still queued, until the queue is empty
+// or the stop context expires.
 func (p *BatchProcessor) drain(batch []storage.LogEntry) {
 	ctx := p.stopCtx
-	queued := len(p.buffer)
-	p.log.Info("draining queue before shutdown", "batch", len(batch), "queued", queued)
+	p.log.Info("draining queue before shutdown", "batch", len(batch), "queued", len(p.buffer))
 	flushed := 0
 	for {
 		batch = p.fill(batch)
@@ -154,9 +191,15 @@ func (p *BatchProcessor) drain(batch []storage.LogEntry) {
 				"dropped", lost, "flushed", flushed, "error", ctx.Err().Error())
 			return
 		}
-		p.flush(ctx, batch, "shutdown")
-		flushed += len(batch)
-		batch = batch[:0]
+		rest := p.flush(ctx, batch, "shutdown")
+		flushed += len(batch) - len(rest)
+		if len(rest) == len(batch) {
+			select {
+			case <-time.After(minRetryDelay):
+			case <-ctx.Done():
+			}
+		}
+		batch = rest
 	}
 }
 
@@ -173,8 +216,19 @@ func (p *BatchProcessor) fill(batch []storage.LogEntry) []storage.LogEntry {
 	return batch
 }
 
+// SubmitWait enqueues entry, waiting for space until ctx is done.
+func (p *BatchProcessor) SubmitWait(ctx context.Context, entry storage.LogEntry) error {
+	select {
+	case p.buffer <- entry:
+		p.metrics.RecordsEnqueued.Inc()
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Submit enqueues entry without blocking. It returns false, and counts a drop,
-// when the queue is full.
+// when the queue is full; the caller must tell the sender.
 func (p *BatchProcessor) Submit(entry storage.LogEntry) bool {
 	select {
 	case p.buffer <- entry:
@@ -187,7 +241,10 @@ func (p *BatchProcessor) Submit(entry storage.LogEntry) bool {
 	}
 }
 
-func (p *BatchProcessor) flush(base context.Context, batch []storage.LogEntry, trigger string) {
+// flush sends batch once and returns the records that still need delivery.
+// The record that was in flight when a flush failed may have been stored, so
+// retrying it can store it twice: delivery is at least once.
+func (p *BatchProcessor) flush(base context.Context, batch []storage.LogEntry, trigger string) []storage.LogEntry {
 	ctx, cancel := context.WithTimeout(base, flushTimeout)
 	defer cancel()
 
@@ -205,31 +262,41 @@ func (p *BatchProcessor) flush(base context.Context, batch []storage.LogEntry, t
 		}
 		p.log.Debug("batch flushed",
 			"records", len(batch), "trigger", trigger, "duration_ms", elapsed.Milliseconds())
-		return
+		return nil
 	}
 
 	acked := min(storage.AckedCount(err), len(batch))
-	failed, discarded := 0, 0
-	if acked < len(batch) {
-		failed = 1 // the in-flight record: outcome uncertain
-		discarded = len(batch) - acked - 1
+	rest := batch[acked:]
+	discarded := 0
+	if errors.Is(err, storage.ErrInvalidRecord) && len(rest) > 0 {
+		// Retrying cannot help, and would block every record behind it.
+		discarded = 1
+		rest = rest[1:]
 	}
 	p.metrics.Batches.WithLabelValues("failure").Inc()
 	p.metrics.BatchFlushDuration.WithLabelValues("failure").Observe(elapsed.Seconds())
 	p.metrics.RecordsWritten.Add(float64(acked))
-	p.metrics.RecordsFailed.Add(float64(failed))
-	p.metrics.RecordsDropped.WithLabelValues("batch_failed").Add(float64(discarded))
-	streak := p.failureStreak.Add(1)
+	p.metrics.RecordsFailed.Add(float64(discarded))
+	p.metrics.RecordsRetried.Add(float64(len(rest)))
 	p.lastFlushError.Store(err.Error())
+	// A slow engine that still makes progress is not an unhealthy one.
+	var streak int64
+	if len(rest) == len(batch) {
+		streak = p.failureStreak.Add(1)
+	} else {
+		p.failureStreak.Store(0)
+	}
 
 	p.log.Error("batch flush failed",
 		"records", len(batch),
 		"acked", acked,
 		"discarded", discarded,
+		"to_retry", len(rest),
 		"trigger", trigger,
 		"duration_ms", elapsed.Milliseconds(),
 		"consecutive_failures", streak,
 		"error", err.Error())
+	return rest
 }
 
 // Heartbeat returns when the worker last made progress.

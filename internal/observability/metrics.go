@@ -36,6 +36,7 @@ type Metrics struct {
 	RecordsDropped  *prometheus.CounterVec // reason
 	RecordsWritten  prometheus.Counter
 	RecordsFailed   prometheus.Counter
+	RecordsRetried  prometheus.Counter
 
 	// Batching
 	Batches            *prometheus.CounterVec // result
@@ -77,7 +78,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		}),
 		RecordsDropped: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "ingest_records_dropped_total",
-			Help: "Records dropped before reaching Rust, by reason (queue_full, batch_failed, shutdown).",
+			Help: "Records not delivered to Rust, by reason: queue_full (refused, and the sender was told) or shutdown (lost).",
 		}, []string{"reason"}),
 		RecordsWritten: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "ingest_records_written_total",
@@ -85,7 +86,12 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		}),
 		RecordsFailed: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "ingest_records_failed_total",
-			Help: "Records whose UDS exchange failed (written or not, without an OK acknowledgement).",
+			Help: "Records discarded because the Rust engine can never store them (invalid).",
+		}),
+
+		RecordsRetried: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "ingest_records_retried_total",
+			Help: "Records queued for another delivery attempt after a failed flush; one record can count several times.",
 		}),
 
 		Batches: prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -124,14 +130,14 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 
 	reg.MustRegister(
 		m.GRPCRequests, m.GRPCRequestErrors, m.GRPCRequestDuration,
-		m.RecordsReceived, m.RecordsEnqueued, m.RecordsDropped, m.RecordsWritten, m.RecordsFailed,
+		m.RecordsReceived, m.RecordsEnqueued, m.RecordsDropped, m.RecordsWritten, m.RecordsFailed, m.RecordsRetried,
 		m.Batches, m.BatchFlushDuration, m.BatchSize,
 		m.UDSConnects, m.UDSFailures, m.UDSConnected, m.UDSRoundTripDuration,
 	)
 
 	// Pre-create known label combinations so series exist (at 0) before the
 	// first event; rate() and absent() alerts then behave predictably.
-	for _, r := range []string{"queue_full", "batch_failed", "shutdown"} {
+	for _, r := range []string{"queue_full", "shutdown"} {
 		m.RecordsDropped.WithLabelValues(r)
 	}
 	for _, r := range []string{"success", "failure"} {

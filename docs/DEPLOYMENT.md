@@ -77,14 +77,14 @@ merge will ship it again.
 
 ## Disk space
 
-The log file is never rotated, and the volume's 2 Gi request is not a hard limit
-with `local-path`. Check it regularly:
+The engine deletes its oldest log files to stay within `RUST_LOG_TOTAL_MAX_MB`
+(1,500 MB), which leaves room in the 2 Gi volume. **Copy logs elsewhere if you
+need to keep them.** At 2,000 records/s, 1,500 MB holds about two hours.
 
 ```bash
-kubectl -n ingestion exec deploy/high-throughput-io -- du -sh /app/logs
 kubectl -n ingestion exec deploy/high-throughput-io -- ls -lh /app/logs
 ```
 
-The engine keeps today's file open under the name it had at startup. After a
-restart on a later date, files from earlier dates are no longer in use and can be
-deleted.
+`local-path` does not enforce the 2 Gi, so other data can still fill the node's
+disk. The engine then answers `ERR`, readiness fails, and agents wait until
+there is space again.

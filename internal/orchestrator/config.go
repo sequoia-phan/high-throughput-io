@@ -12,10 +12,11 @@ import (
 
 // Defaults of the batching settings.
 const (
-	defaultBatchSize     = 20_000
+	defaultBatchSize = 2_000
+	// Small enough to drain within the shutdown timeout at about 2,000
+	// records/s; a full queue makes senders wait, so it does not lose records.
+	defaultQueueCapacity = 20_000
 	defaultFlushInterval = 50 * time.Millisecond
-	// The queue holds this many batches unless its capacity is set explicitly.
-	defaultQueueBatches = 10
 )
 
 // Config holds the orchestrator's settings.
@@ -36,7 +37,7 @@ func LoadConfig(args []string, getenv func(string) string, usageOut io.Writer) (
 	fs := flag.NewFlagSet("grpc-server", flag.ContinueOnError)
 	fs.SetOutput(usageOut)
 	batch := fs.String("batch-size", "", fmt.Sprintf("records that trigger a flush (env BATCH_SIZE, default %d)", defaultBatchSize))
-	queue := fs.String("queue-capacity", "", fmt.Sprintf("records buffered before new ones are dropped (env QUEUE_CAPACITY, default %d x batch size)", defaultQueueBatches))
+	queue := fs.String("queue-capacity", "", fmt.Sprintf("records buffered before new ones are refused (env QUEUE_CAPACITY, default %d)", defaultQueueCapacity))
 	interval := fs.String("flush-interval", "", "longest wait before a partial batch is flushed (env FLUSH_INTERVAL, default "+defaultFlushInterval.String()+")")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
@@ -72,8 +73,7 @@ func LoadConfig(args []string, getenv func(string) string, usageOut io.Writer) (
 	if cfg.Pipeline.BatchSize, err = positiveInt("BATCH_SIZE", pick(*batch, "BATCH_SIZE", strconv.Itoa(defaultBatchSize))); err != nil {
 		return Config{}, err
 	}
-	defaultQueue := strconv.Itoa(defaultQueueBatches * cfg.Pipeline.BatchSize)
-	if cfg.Pipeline.QueueCapacity, err = positiveInt("QUEUE_CAPACITY", pick(*queue, "QUEUE_CAPACITY", defaultQueue)); err != nil {
+	if cfg.Pipeline.QueueCapacity, err = positiveInt("QUEUE_CAPACITY", pick(*queue, "QUEUE_CAPACITY", strconv.Itoa(defaultQueueCapacity))); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil

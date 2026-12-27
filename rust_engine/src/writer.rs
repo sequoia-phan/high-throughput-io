@@ -1,14 +1,12 @@
-//! The single disk-writer task: appends records to the log file and replies
+//! The single disk-writer task: appends records to the log files and replies
 //! to each sender after the line is written and flushed.
 
+use crate::logfile::LogFiles;
 use crate::metrics;
 use crate::state::AppState;
-use std::path::PathBuf;
+use chrono::Local;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
-use tokio::fs::{File, OpenOptions};
-use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::{mpsc, oneshot};
 
 pub struct PendingLog {
@@ -16,39 +14,33 @@ pub struct PendingLog {
     pub ack: oneshot::Sender<Result<(), String>>,
 }
 
-/// Runs until every sender is dropped, then flushes and fsyncs the file.
-pub async fn run_writer(path: PathBuf, mut rx: mpsc::Receiver<PendingLog>, state: Arc<AppState>) {
+/// Runs until every sender is dropped, then fsyncs the current file. If no file
+/// can be opened, records are answered with an error and opening is retried
+/// with the next record.
+pub async fn run_writer(
+    mut files: LogFiles,
+    mut rx: mpsc::Receiver<PendingLog>,
+    state: Arc<AppState>,
+) {
     state.writer_alive.store(true, Ordering::SeqCst);
-    let file = match OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .await
-    {
-        Ok(f) => f,
-        Err(e) => {
-            let msg = format!("open {}: {}", path.display(), e);
-            log_error!("cannot open log file; rejecting all records", "path": path.display().to_string(), "error": e.to_string());
-            state.set_error(msg.clone());
-            // Keep answering so clients get ERR instead of hanging.
-            while let Some(pending) = rx.recv().await {
-                metrics::RUST_DISK_WRITE_FAILURES_TOTAL.inc();
-                let _ = pending.ack.send(Err(msg.clone()));
-            }
-            state.writer_alive.store(false, Ordering::SeqCst);
-            return;
+    let dir = files.dir().display().to_string();
+    match files.prepare(Local::now().date_naive()).await {
+        Ok(()) => {
+            state.writer_ready.store(true, Ordering::SeqCst);
+            log_info!("disk writer ready", "dir": dir);
         }
-    };
-    let mut writer = BufWriter::with_capacity(64 * 1024, file);
-    state.writer_ready.store(true, Ordering::SeqCst);
-    log_info!("disk writer ready", "path": path.display().to_string());
+        Err(e) => {
+            log_error!("cannot open a log file", "dir": dir, "error": e.to_string());
+            state.set_error(format!("open log file in {dir}: {e}"));
+        }
+    }
 
     let mut failure_streak: u64 = 0;
     while let Some(pending) = rx.recv().await {
         metrics::RUST_WRITER_QUEUE_DEPTH.set(rx.len() as i64);
 
-        let result = append(&mut writer, &pending.line).await;
-        match result {
+        let result = files.append(&pending.line, Local::now().date_naive()).await;
+        match &result {
             Ok(()) => {
                 metrics::RUST_WRITE_BYTES_TOTAL.inc_by(pending.line.len() as u64);
                 metrics::RUST_RECORDS_WRITTEN_TOTAL.inc();
@@ -56,78 +48,60 @@ pub async fn run_writer(path: PathBuf, mut rx: mpsc::Receiver<PendingLog>, state
                     log_info!("disk writes recovered", "previous_failures": failure_streak);
                     failure_streak = 0;
                 }
+                state.writer_ready.store(true, Ordering::SeqCst);
                 state.last_write_ok.store(true, Ordering::SeqCst);
-                let _ = pending.ack.send(Ok(()));
             }
             Err(msg) => {
                 failure_streak += 1;
                 // Log the first failure and then every 1000th to avoid floods.
                 if failure_streak == 1 || failure_streak.is_multiple_of(1000) {
-                    log_error!("disk write failed", "path": path.display().to_string(), "error": msg, "consecutive_failures": failure_streak);
+                    log_error!("disk write failed", "dir": dir, "error": msg, "consecutive_failures": failure_streak);
                 }
                 state.set_error(msg.clone());
                 state.last_write_ok.store(false, Ordering::SeqCst);
-                let _ = pending.ack.send(Err(msg));
             }
         }
+        let _ = pending.ack.send(result);
     }
 
     metrics::RUST_WRITER_QUEUE_DEPTH.set(0);
-    let flushed = writer.flush().await;
-    let synced = writer.get_ref().sync_all().await;
-    match (flushed, synced) {
-        (Ok(()), Ok(())) => {
-            log_info!("disk writer stopped; file flushed and synced", "path": path.display().to_string())
+    match files.close().await {
+        Ok(()) => log_info!("disk writer stopped; file flushed and synced", "dir": dir),
+        Err(e) => {
+            log_error!("disk writer stopped; fsync failed", "dir": dir, "error": e.to_string())
         }
-        (f, s) => log_error!("disk writer stopped with errors", "path": path.display().to_string(),
-            "flush_error": f.err().map(|e| e.to_string()), "sync_error": s.err().map(|e| e.to_string())),
     }
     state.writer_alive.store(false, Ordering::SeqCst);
-}
-
-/// Writes one line and flushes it to the file (no fsync), counting failures.
-async fn append(writer: &mut BufWriter<File>, line: &str) -> Result<(), String> {
-    if let Err(e) = writer.write_all(line.as_bytes()).await {
-        metrics::RUST_DISK_WRITE_FAILURES_TOTAL.inc();
-        return Err(format!("write: {e}"));
-    }
-    let started = Instant::now();
-    if let Err(e) = writer.flush().await {
-        metrics::RUST_DISK_FLUSH_FAILURES_TOTAL.inc();
-        return Err(format!("flush: {e}"));
-    }
-    metrics::RUST_DISK_FLUSH_DURATION.observe(started.elapsed().as_secs_f64());
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logfile::{Limits, tests::temp_dir};
+    use std::path::PathBuf;
 
-    fn temp_path(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("rust_engine_test_{}_{}", name, std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("app.log")
+    const LIMITS: Limits = Limits {
+        max_file_bytes: 1 << 20,
+        max_total_bytes: 1 << 24,
+    };
+
+    async fn send(tx: &mpsc::Sender<PendingLog>, line: &str) -> Result<(), String> {
+        let (ack, reply) = oneshot::channel();
+        let line = line.into();
+        tx.send(PendingLog { line, ack }).await.unwrap();
+        reply.await.unwrap()
     }
 
     #[tokio::test]
     async fn writes_acks_and_syncs_on_close() {
-        let path = temp_path("writes");
+        let dir = temp_dir("writes");
         let state = Arc::new(AppState::new());
         let (tx, rx) = mpsc::channel(8);
-        let task = tokio::spawn(run_writer(path.clone(), rx, state.clone()));
+        let files = LogFiles::new(dir.clone(), LIMITS);
+        let task = tokio::spawn(run_writer(files, rx, state.clone()));
 
         for i in 0..3 {
-            let (ack_tx, ack_rx) = oneshot::channel();
-            tx.send(PendingLog {
-                line: format!("line{i}\n"),
-                ack: ack_tx,
-            })
-            .await
-            .unwrap();
-            assert_eq!(ack_rx.await.unwrap(), Ok(()));
+            assert_eq!(send(&tx, &format!("line{i}\n")).await, Ok(()));
         }
         assert!(
             state.ready().is_err(),
@@ -138,32 +112,29 @@ mod tests {
 
         drop(tx);
         task.await.unwrap();
+        let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
         assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
+            std::fs::read_to_string(file.path()).unwrap(),
             "line0\nline1\nline2\n"
         );
         assert!(!state.writer_alive.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
-    async fn open_failure_rejects_records_and_fails_readiness() {
-        let path = PathBuf::from("/nonexistent-dir-for-test/app.log");
+    async fn open_failure_rejects_records_then_recovers() {
+        let dir: PathBuf = temp_dir("open_failure").join("missing");
         let state = Arc::new(AppState::new());
         state.listener_ready.store(true, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel(8);
-        let task = tokio::spawn(run_writer(path, rx, state.clone()));
+        let files = LogFiles::new(dir.clone(), LIMITS);
+        let task = tokio::spawn(run_writer(files, rx, state.clone()));
 
-        let (ack_tx, ack_rx) = oneshot::channel();
-        tx.send(PendingLog {
-            line: "x\n".into(),
-            ack: ack_tx,
-        })
-        .await
-        .unwrap();
-        let reply = ack_rx.await.unwrap();
-        assert!(reply.unwrap_err().contains("open"));
-        let ready = state.ready();
-        assert!(ready.unwrap_err().contains("disk writer not ready"));
+        assert!(send(&tx, "x\n").await.unwrap_err().contains("open"));
+        assert!(state.ready().unwrap_err().contains("disk writer not ready"));
+
+        std::fs::create_dir(&dir).unwrap();
+        assert_eq!(send(&tx, "x\n").await, Ok(()));
+        assert!(state.ready().is_ok());
 
         drop(tx);
         task.await.unwrap();

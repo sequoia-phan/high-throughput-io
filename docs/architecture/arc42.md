@@ -11,7 +11,7 @@ exists to study burst ingestion, batching, Unix sockets and buffered disk I/O.
 | Quality goal | What it means here |
 |---|---|
 | Absorb bursts | gRPC handlers never wait for the disk; a bounded queue sits in between |
-| Visible loss | every lost record is counted, with a reason |
+| No silent loss | a record is stored, refused with an error, or counted as lost |
 | Clean shutdown | on SIGTERM, everything already queued reaches the file, within a deadline |
 | Operable | health endpoints, metrics and JSON logs in both processes |
 
@@ -44,7 +44,8 @@ There is no interface for reading records back.
 ## 4. Solution strategy
 
 - **Separate receiving from writing.** Handlers put records in a bounded Go channel. One worker moves them to the engine.
-- **Drop rather than block.** When the queue is full, new records are dropped and counted.
+- **Refuse rather than drop.** When the queue is full, the sender gets an error and keeps the record.
+- **Retry until stored.** Records the engine did not acknowledge are sent again.
 - **Acknowledge each record.** The engine answers `OK` only after the record is written to the file, so the orchestrator knows exactly how much of a failed batch was stored.
 - **One writer.** A single Rust task owns the file, so lines never interleave.
 
@@ -108,9 +109,9 @@ sequenceDiagram
     participant R as Rust connection
     participant W as Rust writer
     A->>G: UploadMetric(record)
-    G->>Q: Submit (drops if full)
-    G-->>A: success=true
-    Note over Q: flush at 20,000 records or every 50 ms
+    G->>Q: Submit
+    G-->>A: success, or RESOURCE_EXHAUSTED if the queue is full
+    Note over Q: flush at 2,000 records or every 50 ms
     loop each record in the batch
         Q->>R: JSON line
         R->>W: validated line
@@ -120,9 +121,9 @@ sequenceDiagram
     end
 ```
 
-The agent's reply comes before the record is stored, and is `success=true` even
-when the queue was full. `StreamMetrics` feeds the same queue; the bundled agent
-does not use it.
+Success means queued, not stored. If the queue is full, the agent keeps the
+record and sends it again after a pause. `StreamMetrics` feeds the same queue and
+stops reading while it is full; the bundled agent does not use it.
 
 ### Socket protocol
 
@@ -130,15 +131,18 @@ The orchestrator keeps one connection open. It sends one JSON line, then waits
 for `OK` or `ERR <reason>` before sending the next. Each exchange is limited to
 2 s, and a whole flush to 5 s.
 
-If an exchange fails, the connection is closed and the batch is abandoned:
+If an exchange fails, the connection is closed and delivery is retried, with
+pauses from 100 ms up to 2 s:
 
-| Records | Outcome | Counted as |
+| Records | What happens | Counted as |
 |---|---|---|
 | before the failure | stored | `ingest_records_written_total` |
-| the one in flight | unknown | `ingest_records_failed_total` |
-| after it | lost | `ingest_records_dropped_total{reason="batch_failed"}` |
+| the one in flight | retried; it may already be stored, so it can appear twice | `ingest_records_retried_total` |
+| after it | retried | `ingest_records_retried_total` |
+| an invalid one | discarded, so it cannot block the others | `ingest_records_failed_total` |
 
-Nothing is retried. The next flush reconnects.
+Delivery is therefore **at least once**. Meanwhile the queue fills up and agents
+are told to wait.
 
 ### Shutdown
 
@@ -161,7 +165,8 @@ has a short gap in which agents cannot connect.
 - **Configuration:** environment variables, with flags for some Go settings. Invalid orchestrator and agent values stop the process at startup. See [Configuration](../CONFIGURATION.md).
 - **Metrics:** labels come from small fixed sets. Client IDs and error texts are never labels.
 - **Logging:** one JSON object per line on stdout, with nothing per record at `info`.
-- **Backpressure:** the engine slows the batch worker, the queue fills, and new records are dropped. Agents are not told to slow down.
+- **Backpressure:** a slow engine slows the batch worker, the queue fills, and agents are told to wait.
+- **Disk use:** log files rotate by day and size, and the oldest are deleted to respect a total limit.
 - **Security:** no TLS, authentication or rate limit on gRPC. The container runs as a non-root user.
 
 ## 9. Architecture decisions
@@ -173,7 +178,8 @@ time. Record new decisions as numbered files in `docs/architecture/decisions/`.
 |---|---|
 | Two processes joined by a Unix socket | each can be changed alone; costs a round trip and JSON encoding per record |
 | One record in flight | exact accounting after a failure; caps throughput at 1 / round trip |
-| Drop when the queue is full | handlers stay fast; records are lost under sustained overload |
+| Refuse records when the queue is full | handlers stay fast and nothing is lost silently; agents fall behind under sustained overload |
+| Retry until acknowledged | no loss when the engine is slow or the disk is full; rare duplicates |
 | Flush per record, fsync only on shutdown | survives a process crash, but not a power loss |
 | Images deployed by digest, from Git | the running version is always visible in Git |
 
@@ -183,7 +189,8 @@ time. Record new decisions as numbered files in `docs/architecture/decisions/`.
 |---|---|
 | SIGTERM with records queued | all stored within `SHUTDOWN_TIMEOUT` (20 s), or the remainder counted as `shutdown` drops |
 | Engine unreachable | readiness fails; flushing resumes by itself once the engine is back |
-| Disk write fails | the record is answered `ERR`; engine readiness fails until a write succeeds |
+| Disk write fails | the record is answered `ERR` and retried; engine readiness fails until a write succeeds |
+| Engine five times slower than arrivals | nothing that was accepted is lost |
 | Batch worker stuck for over 30 s | liveness fails and Kubernetes restarts the pod |
 
 The first is covered by `TestShutdownDrainsQueue` in `internal/orchestrator`.
@@ -192,17 +199,16 @@ The first is covered by `TestShutdownDrainsQueue` in `internal/orchestrator`.
 
 | # | Risk | Severity | Direction |
 |---|---|---|---|
-| 1 | **A full batch cannot finish in time.** At about 0.45 ms per record, 20,000 records need 9 s, but a flush is cut off at 5 s and the rest is lost. This starts when arrivals exceed about 2,000 records/s. | High | lower `BATCH_SIZE` to about 2,000 and set `QUEUE_CAPACITY` explicitly, because it otherwise shrinks too |
-| 2 | **The log file grows without limit.** It is named at startup and never rotated. At 2,000 records/s of about 100 bytes, that is roughly 18 GB a day against a 2 Gi volume request, which `local-path` does not normally enforce. | High | rotate by size and date, and delete old files |
-| 3 | **Throughput is capped near 2,000 records/s** by waiting for each acknowledgement, not by CPU. | High | send ahead while reading acknowledgements in order, and group writes in the engine |
-| 4 | **Drops are invisible to the sender.** `UploadMetric` reports success when the queue is full. | High | return `RESOURCE_EXHAUSTED` and make the agent back off |
-| 5 | **Failed batches are not retried.** | Medium | requeue unacknowledged records, accepting a possible duplicate |
-| 6 | **gRPC is open to the network** through a NodePort, with no TLS or authentication. | Medium | TLS plus a token, or a network policy |
-| 7 | **No alerts.** Alertmanager is disabled and no rules exist. | Medium | alert on drops, failed flushes, disk usage and CPU throttling |
-| 8 | **Agent records are never forgotten.** `presence` keeps one entry per client ID for the life of the process. | Low | evict entries that have been offline for long |
+| 1 | **Throughput is capped** by waiting for each acknowledgement, not by CPU: between about 2,000 and 8,000 records/s in lab runs. | High | send ahead while reading acknowledgements in order, and group writes in the engine |
+| 2 | **A crash loses the queue**, up to 20,000 records already confirmed to agents. | Medium | confirm only after storing, or write the queue to disk |
+| 3 | **Retention deletes data** that exists nowhere else. | Medium | ship closed files to other storage |
+| 4 | **gRPC is open to the network** through a NodePort, with no TLS or authentication. | Medium | TLS plus a token, or a network policy |
+| 5 | **No alerts.** Alertmanager is disabled and no rules exist. | Medium | alert on losses, failed flushes, disk usage and CPU throttling |
+| 6 | **A retried record can be stored twice.** | Low | add a record ID and remove duplicates when reading |
+| 7 | **Agents are never forgotten.** `presence` keeps one entry per client ID for the life of the process. | Low | evict entries that have been offline for long |
 
-The ~0.45 ms round trip and the 2,000 records/s ceiling were measured on one
-machine on 2026-12-06. Measure again on your own hardware.
+The throughput figures come from one machine, on 2026-12-06 and 2026-12-18.
+Measure again on your own hardware.
 
 ## 12. Glossary
 

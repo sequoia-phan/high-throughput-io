@@ -12,8 +12,10 @@ import (
 	"github.com/sequoia-phan/high-throughput-io/internal/metricspb"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -21,6 +23,11 @@ const (
 	probeTimeout = 3 * time.Second
 	readyTimeout = 5 * time.Second
 	pushTimeout  = 2 * time.Second
+
+	// Pause before re-sending a record the server had no room for; doubles
+	// while the server stays full.
+	minBackoff = 10 * time.Millisecond
+	maxBackoff = time.Second
 )
 
 // Agent pushes one record per unary RPC until its context is canceled,
@@ -29,6 +36,8 @@ type Agent struct {
 	cfg  Config
 	host *hostSampler
 	log  *slog.Logger
+
+	pending *metricspb.MetricRequest // collected but not accepted yet
 }
 
 // New creates an Agent. logger may be nil.
@@ -98,16 +107,35 @@ func waitForReady(ctx context.Context, conn *grpc.ClientConn) error {
 }
 
 // pushLoop pushes records until a push fails or ctx is done, and returns how
-// many succeeded.
+// many succeeded. A record that was not accepted is kept and sent again, after
+// a pause if the server is full, or on the next connection.
 func (a *Agent) pushLoop(ctx context.Context, client metricspb.MetricsServiceClient) (pushed int64) {
+	backoff := minBackoff
+	refused := 0
 	for ctx.Err() == nil {
-		rec := a.collect()
-		if err := push(ctx, client, rec); err != nil {
+		if a.pending == nil {
+			a.pending = a.collect()
+		}
+		err := push(ctx, client, a.pending)
+		if status.Code(err) == codes.ResourceExhausted {
+			if refused++; refused == 1 {
+				a.log.Warn("server queue is full, slowing down")
+			}
+			sleepCtx(ctx, backoff)
+			backoff = min(2*backoff, maxBackoff)
+			continue
+		}
+		if err != nil {
 			a.log.Error("push failed, reconnecting", "error", err.Error(), "pushed_on_connection", pushed)
 			return pushed
 		}
+		if refused > 0 {
+			a.log.Info("server accepts records again", "refused_pushes", refused)
+			refused, backoff = 0, minBackoff
+		}
 		pushed++
-		a.log.Debug("push succeeded", "message", rec.Message)
+		a.log.Debug("push succeeded", "message", a.pending.Message)
+		a.pending = nil
 		if a.cfg.Interval > 0 {
 			sleepCtx(ctx, a.cfg.Interval)
 		}

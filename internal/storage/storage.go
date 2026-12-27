@@ -26,9 +26,13 @@ type EngineBridge interface {
 // ErrEngineUnavailable is returned when the storage engine cannot be reached.
 var ErrEngineUnavailable = errors.New("storage engine unavailable")
 
+// ErrInvalidRecord means the record at index BatchError.Acked can never be
+// stored, so retrying it is pointless.
+var ErrInvalidRecord = errors.New("invalid record")
+
 // BatchError reports a WriteBatch failure. Acked records were confirmed with
-// OK by Rust; the record at index Acked (if any) has an uncertain outcome;
-// later records were not sent.
+// OK by Rust; the record at index Acked (if any) has an uncertain outcome
+// unless Err is ErrInvalidRecord; later records were not sent.
 type BatchError struct {
 	Acked int
 	Op    string // one of the observability.UDSOp* values

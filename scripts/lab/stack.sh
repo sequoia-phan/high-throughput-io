@@ -2,7 +2,7 @@
 # Local troubleshooting lab: run the Rust engine and the Go orchestrator on
 # loopback-only ports, separate from the k3s deployment and scripts/run-local.sh.
 #
-#   scripts/lab/stack.sh start [BATCH_SIZE]   build if needed, start both (default batch 20000)
+#   scripts/lab/stack.sh start [BATCH_SIZE]   build if needed, start both (default batch 2000)
 #   scripts/lab/stack.sh restart-go BATCH_SIZE  restart only the orchestrator
 #   scripts/lab/stack.sh stop
 #   scripts/lab/stack.sh status
@@ -25,7 +25,7 @@ stop_proc() { # stop_proc <exact process name>
 }
 
 start_go() {
-  local batch="${1:-20000}"
+  local batch="${1:-2000}"
   (cd "$LAB_DIR" && RUST_SOCKET_PATH="$LAB_DIR/rust.sock" GRPC_ADDR=127.0.0.1:50199 \
     OPS_HTTP_ADDR=127.0.0.1:18080 PPROF_ADDR=127.0.0.1:16060 BATCH_SIZE="$batch" \
     nohup "$GO_BIN" >"$LAB_DIR/go.out" 2>&1 &)
@@ -42,7 +42,7 @@ case "${1:-}" in
       nohup "$RUST_BIN" >"$LAB_DIR/rust.out" 2>&1 &)
     for _ in $(seq 50); do [[ -S "$LAB_DIR/rust.sock" ]] && break; sleep 0.1; done
     echo "rust engine: socket $LAB_DIR/rust.sock"
-    start_go "${2:-20000}"
+    start_go "${2:-2000}"
     ;;
   restart-go)
     stop_proc grpc-server
