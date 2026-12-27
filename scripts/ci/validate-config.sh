@@ -163,6 +163,10 @@ for path in files:
             expr = t.get("expr")
             if not expr:
                 continue
+            # LogQL (Loki panels) is not PromQL: promtool cannot check it.
+            if ((t.get("datasource") or p.get("datasource") or {}).get("type")) == "loki":
+                print(f"  [skip] {path.split('/')[-1]} / {p.get('title')} / {t.get('refId')} (LogQL)")
+                continue
             for pat, rep in SUBS:
                 expr = re.sub(pat, rep, expr)
             rules.append({"record": f"dashboard:check:{len(rules)}", "expr": expr})

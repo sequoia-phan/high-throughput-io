@@ -164,7 +164,7 @@ has a short gap in which agents cannot connect.
 
 - **Configuration:** environment variables, with flags for some Go settings. Invalid orchestrator and agent values stop the process at startup. See [Configuration](../CONFIGURATION.md).
 - **Metrics:** labels come from small fixed sets. Client IDs and error texts are never labels.
-- **Logging:** one JSON object per line on stdout, with nothing per record at `info`.
+- **Logging:** one JSON object per line on stdout, with nothing per record at `info`. Alloy sends pod logs and node journals to Loki, kept 7 days and searched in Grafana (`docs/LOGGING.md`).
 - **Alerting:** 11 Prometheus rules, sent to Slack by Alertmanager, each with a runbook (`docs/ALERTING.md`).
 - **Backpressure:** a slow engine slows the batch worker, the queue fills, and agents are told to wait.
 - **Disk use:** log files rotate by day and size, and the oldest are deleted to respect a total limit.

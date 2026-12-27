@@ -37,6 +37,14 @@ datasources:
         editable: false
         jsonData:
           timeInterval: 30s # matches server.global.scrape_interval
+      - name: Loki
+        uid: loki
+        type: loki
+        access: proxy
+        url: http://loki.monitoring.svc.cluster.local:3100
+        editable: false
+        jsonData:
+          maxLines: 1000
 
 sidecar:
   dashboards:

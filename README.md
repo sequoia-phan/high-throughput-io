@@ -56,4 +56,5 @@ Causes and fixes: [Risks and technical debt](docs/architecture/arc42.md#11-risks
 | read metrics, logs, probes or dashboards | [Observability](docs/OBSERVABILITY.md) |
 | set up Slack alerts or add an alert | [Alerting](docs/ALERTING.md) |
 | respond to an alert | [Runbooks](docs/RUNBOOKS.md) |
+| search logs from pods and nodes | [Logging](docs/LOGGING.md) |
 | understand the CI pipeline | [CI](docs/CI.md) |
