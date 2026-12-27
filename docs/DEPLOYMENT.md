@@ -22,6 +22,8 @@ then reconnect by themselves.
 | `high-throughput-io` | `deployments/k3s/overlays/homelab` | `main` | automatic, self-healing |
 | `prometheus` | `monitoring/prometheus/values.yaml` | `dev` | manual |
 | `grafana` | `monitoring/grafana/` | `dev` | manual |
+| `loki` | `monitoring/loki/values.yaml` | `dev` | manual |
+| `alloy` | `monitoring/alloy/values.yaml` | `dev` | manual |
 
 Self-healing reverts manual edits to the app's resources, so change Git instead.
 

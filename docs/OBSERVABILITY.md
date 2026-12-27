@@ -128,7 +128,8 @@ sum by (op) (rate(ingest_uds_failures_total[5m]))
 
 ## Structured logs
 
-Both processes write one JSON object per line to stdout.
+Both processes write one JSON object per line to stdout. In the cluster these
+lines are collected into Loki and searched in Grafana: see [Logging](LOGGING.md).
 
 - **Go** (`log/slog`): `time`, `level`, `msg`, `service` (`orchestrator`/`agent`), `component` (`pipeline`, `uds`, `grpc`, `agent_health`) plus event fields such as `records`, `acked`, `discarded`, `duration_ms`, `consecutive_failures`, `error`.
 - **Rust**: `time` (UTC), `level`, `msg`, `service` (`rust_engine`) plus event fields such as `path`, `error`, `consecutive_failures`, `signal`.

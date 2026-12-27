@@ -5,11 +5,20 @@ Slack message links here. Work top to bottom: **confirm**, **find the cause**,
 **fix**, then **check it recovered**. Write down what you did and when: it
 becomes the incident timeline.
 
+**Logs first:** in Grafana, open *Explore → Loki* for the time of the alert, or
+the **Logs (Loki)** row of the dashboard. Logs there survive restarts; more
+queries in `docs/LOGGING.md`.
+
+```logql
+{namespace="ingestion"} | json | level=~"WARN|ERROR"          # the app's problems
+{job="node/journal", node="<node>"}                             # a node's own services
+```
+
 Shortcuts used below:
 
 ```bash
 NS=ingestion; APP=deploy/high-throughput-io
-kubectl -n $NS logs $APP --since=30m | grep -E '"level":"(WARN|ERROR)"'   # recent problems
+kubectl -n $NS logs $APP --since=30m | grep -E '"level":"(WARN|ERROR)"'   # recent problems, current pod only
 kubectl -n $NS exec $APP -- wget -qO- 127.0.0.1:8080/readyz              # orchestrator checks
 kubectl -n $NS exec $APP -- wget -qO- 127.0.0.1:9090/readyz              # Rust engine checks
 ```
@@ -41,6 +50,7 @@ kubectl -n ingestion get pods -o wide
 kubectl -n ingestion describe $APP | tail -20         # events: probes, OOMKilled, image pull
 kubectl -n ingestion logs $APP --previous | tail -50  # why the last container died
 ```
+In Loki, the last lines before the crash: `{namespace="ingestion"} | json | level=~"WARN|ERROR"`.
 **Fix:** if the pod crash-loops, see [PodCrashLooping](#podcrashlooping). If a
 new image caused it, roll back (`docs/DEPLOYMENT.md#roll-back`). If the pod is
 fine but the scrape fails, check the Prometheus target page for the error.
@@ -143,7 +153,9 @@ kubectl get nodes -o wide
 ping -c 3 <node IP>
 ssh <node IP> 'uptime; systemctl --failed'
 ```
-In Proxmox, check that the VM is running and look at its console.
+In Proxmox, check that the VM is running and look at its console. In Loki, the
+node's last journal lines before it went quiet:
+`{job="node/journal", node="<node>"}`.
 
 **Fix:** start the VM if it stopped; if it runs but is unreachable, check its
 network: bridge, IP address and host firewall. Pods on
