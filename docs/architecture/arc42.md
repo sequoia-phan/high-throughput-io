@@ -165,6 +165,7 @@ has a short gap in which agents cannot connect.
 - **Configuration:** environment variables, with flags for some Go settings. Invalid orchestrator and agent values stop the process at startup. See [Configuration](../CONFIGURATION.md).
 - **Metrics:** labels come from small fixed sets. Client IDs and error texts are never labels.
 - **Logging:** one JSON object per line on stdout, with nothing per record at `info`.
+- **Alerting:** 11 Prometheus rules, sent to Slack by Alertmanager, each with a runbook (`docs/ALERTING.md`).
 - **Backpressure:** a slow engine slows the batch worker, the queue fills, and agents are told to wait.
 - **Disk use:** log files rotate by day and size, and the oldest are deleted to respect a total limit.
 - **Security:** no TLS, authentication or rate limit on gRPC. The container runs as a non-root user.
@@ -203,9 +204,8 @@ The first is covered by `TestShutdownDrainsQueue` in `internal/orchestrator`.
 | 2 | **A crash loses the queue**, up to 20,000 records already confirmed to agents. | Medium | confirm only after storing, or write the queue to disk |
 | 3 | **Retention deletes data** that exists nowhere else. | Medium | ship closed files to other storage |
 | 4 | **gRPC is open to the network** through a NodePort, with no TLS or authentication. | Medium | TLS plus a token, or a network policy |
-| 5 | **No alerts.** Alertmanager is disabled and no rules exist. | Medium | alert on losses, failed flushes, disk usage and CPU throttling |
-| 6 | **A retried record can be stored twice.** | Low | add a record ID and remove duplicates when reading |
-| 7 | **Agents are never forgotten.** `presence` keeps one entry per client ID for the life of the process. | Low | evict entries that have been offline for long |
+| 5 | **A retried record can be stored twice.** | Low | add a record ID and remove duplicates when reading |
+| 6 | **Agents are never forgotten.** `presence` keeps one entry per client ID for the life of the process. | Low | evict entries that have been offline for long |
 
 The throughput figures come from one machine, on 2026-12-06 and 2026-12-18.
 Measure again on your own hardware.

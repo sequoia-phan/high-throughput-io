@@ -54,4 +54,6 @@ Causes and fixes: [Risks and technical debt](docs/architecture/arc42.md#11-risks
 | build, test or change the code | [Development](docs/DEVELOPMENT.md) |
 | deploy to k3s or roll back | [Deployment](docs/DEPLOYMENT.md) |
 | read metrics, logs, probes or dashboards | [Observability](docs/OBSERVABILITY.md) |
+| set up Slack alerts or add an alert | [Alerting](docs/ALERTING.md) |
+| respond to an alert | [Runbooks](docs/RUNBOOKS.md) |
 | understand the CI pipeline | [CI](docs/CI.md) |

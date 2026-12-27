@@ -9,9 +9,55 @@ kube-state-metrics:
 prometheus-pushgateway:
   enabled: false
 
-# Alertmanager will be deployed later.
+# Alertmanager sends firing alerts to Slack. The webhook URL is not in Git:
+# create the Secret first (docs/ALERTING.md), or the pod cannot start.
 alertmanager:
-  enabled: false
+  enabled: true
+  persistence:
+    enabled: true          # keeps silences across restarts
+    storageClass: local-path
+    size: 1Gi
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 100m
+      memory: 128Mi
+  extraSecretMounts:
+    - name: slack
+      mountPath: /etc/alertmanager/slack
+      secretName: alertmanager-slack     # key: webhook-url
+      readOnly: true
+  config:
+    global:
+      resolve_timeout: 5m
+    route:
+      receiver: slack
+      group_by: [alertname, severity]
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 4h
+      routes:
+        - matchers: ['severity="critical"']
+          receiver: slack
+          repeat_interval: 1h
+    # While the app is down, its other alerts only add noise.
+    inhibit_rules:
+      - source_matchers: ['alertname="IngestTargetDown"']
+        target_matchers: ['job="high-throughput-io"', 'alertname!="IngestTargetDown"']
+    receivers:
+      - name: slack
+        slack_configs:
+          - api_url_file: /etc/alertmanager/slack/webhook-url
+            channel: "#homelab-alerts"
+            send_resolved: true
+            title: '{{ if eq .Status "firing" }}:rotating_light:{{ else }}:white_check_mark:{{ end }} [{{ .Status | toUpper }}] {{ .CommonLabels.alertname }} ({{ .CommonLabels.severity }})'
+            text: |-
+              {{ range .Alerts }}*{{ .Annotations.summary }}*
+              {{ .Annotations.description }}
+              Runbook: {{ .Annotations.runbook_url }}
+              {{ end }}
 
 server:
   replicaCount: 1
@@ -113,3 +159,113 @@ extraScrapeConfigs: |
       - targets:
           - argocd-notifications-controller-metrics.argocd.svc.cluster.local:9001
 
+# Alert rules. Each one links to its section in docs/RUNBOOKS.md, and
+# monitoring/prometheus/tests/alerting_rules_test.yml proves it fires.
+serverFiles:
+  alerting_rules.yml:
+    groups:
+      - name: high-throughput-io
+        rules:
+          - alert: IngestTargetDown
+            expr: up{job="high-throughput-io"} == 0
+            for: 2m
+            labels:
+              severity: critical
+            annotations:
+              summary: "{{ $labels.component }} is not answering scrapes"
+              description: "Prometheus could not scrape {{ $labels.component }} on {{ $labels.instance }} for 2 minutes."
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#ingesttargetdown
+          - alert: IngestRecordsLost
+            expr: sum(increase(ingest_records_dropped_total{reason="shutdown"}[10m])) + sum(increase(ingest_records_failed_total[10m])) > 0
+            labels:
+              severity: critical
+            annotations:
+              summary: "Accepted records were lost"
+              description: "{{ $value | printf \"%.0f\" }} records accepted from agents in the last 10 minutes were not stored."
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#ingestrecordslost
+          - alert: IngestDiskWriteErrors
+            expr: sum(rate(rust_disk_write_failures_total[5m])) + sum(rate(rust_disk_flush_failures_total[5m])) > 0
+            for: 2m
+            labels:
+              severity: critical
+            annotations:
+              summary: "The Rust engine cannot write to disk"
+              description: "Disk writes have been failing for 2 minutes. Records are retried, so agents are slowed down instead of losing data."
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#ingestdiskwriteerrors
+          - alert: IngestRefusingRecords
+            expr: sum(rate(ingest_records_dropped_total{reason="queue_full"}[5m])) > 0
+            for: 10m
+            labels:
+              severity: warning
+            annotations:
+              summary: "The ingest queue is full; agents are being slowed down"
+              description: "The orchestrator has refused records for 10 minutes ({{ $value | humanize }}/s). Nothing is lost, but agents fall behind."
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#ingestrefusingrecords
+          - alert: IngestFlushesFailing
+            expr: sum(increase(ingest_batches_total{result="failure"}[10m])) > 3
+            labels:
+              severity: warning
+            annotations:
+              summary: "Batches to the Rust engine keep failing"
+              description: "{{ $value | printf \"%.0f\" }} batch flushes failed in 10 minutes. They are retried; see ingest_uds_failures_total by op."
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#ingestflushesfailing
+          - alert: IngestCPUThrottled
+            expr: |-
+              sum(rate(container_cpu_cfs_throttled_periods_total{namespace="ingestion", container="ingestion"}[5m]))
+                / sum(rate(container_cpu_cfs_periods_total{namespace="ingestion", container="ingestion"}[5m])) > 0.25
+            for: 10m
+            labels:
+              severity: warning
+            annotations:
+              summary: "The ingestion pod is CPU-throttled"
+              description: "{{ $value | humanizePercentage }} of CPU periods are throttled. This slowed the pipeline in the 2026-12-06 incident."
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#ingestcputhrottled
+      - name: homelab-nodes
+        rules:
+          - alert: NodeDown
+            expr: up{job="node-exporter-homelab"} == 0
+            for: 3m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Node {{ $labels.node }} is down"
+              description: "node exporter on {{ $labels.instance }} has not answered for 3 minutes."
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#nodedown
+          - alert: NodeDiskAlmostFull
+            expr: |-
+              node_filesystem_avail_bytes{job="node-exporter-homelab", mountpoint="/", fstype!~"tmpfs|overlay"}
+                / node_filesystem_size_bytes{job="node-exporter-homelab", mountpoint="/", fstype!~"tmpfs|overlay"} < 0.10
+            for: 10m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Root disk on {{ $labels.node }} is almost full"
+              description: "Only {{ $value | humanizePercentage }} of / is free on {{ $labels.node }}."
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#nodediskalmostfull
+          - alert: NodeDiskFillsWithin24h
+            expr: |-
+              predict_linear(node_filesystem_avail_bytes{job="node-exporter-homelab", mountpoint="/", fstype!~"tmpfs|overlay"}[6h], 24 * 3600) < 0
+            for: 30m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Root disk on {{ $labels.node }} will fill within a day"
+              description: "At the rate of the last 6 hours, / on {{ $labels.node }} runs out of space within 24 hours."
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#nodediskfillswithin24h
+          - alert: NodeMemoryHigh
+            expr: 1 - node_memory_MemAvailable_bytes{job="node-exporter-homelab"} / node_memory_MemTotal_bytes{job="node-exporter-homelab"} > 0.90
+            for: 10m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Memory on {{ $labels.node }} is over 90% used"
+              description: "{{ $value | humanizePercentage }} of memory is in use on {{ $labels.node }}."
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#nodememoryhigh
+          - alert: PodCrashLooping
+            expr: increase(kube_pod_container_status_restarts_total[15m]) > 3
+            labels:
+              severity: warning
+            annotations:
+              summary: "{{ $labels.namespace }}/{{ $labels.pod }} keeps restarting"
+              description: "Container {{ $labels.container }} restarted {{ $value | printf \"%.0f\" }} times in 15 minutes."
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#podcrashlooping
