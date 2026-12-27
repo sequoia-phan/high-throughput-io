@@ -121,6 +121,11 @@ PY
     # the kubernetes_sd jobs reference do not exist outside the cluster.
     docker run --rm -v "$WORK/etc-config:/etc/config:ro" --entrypoint promtool "$PROMTOOL_IMAGE" \
         check config --syntax-only /etc/config/prometheus.yml || fail "promtool check config"
+    step "Prometheus: alert rules and their unit tests"
+    docker run --rm -v "$WORK/etc-config:/etc/config:ro" -v "$PWD/monitoring/prometheus/tests:/tests:ro" \
+        --entrypoint promtool "$PROMTOOL_IMAGE" check rules /etc/config/alerting_rules.yml || fail "promtool check rules"
+    docker run --rm -v "$WORK/etc-config:/etc/config:ro" -v "$PWD/monitoring/prometheus/tests:/tests:ro" \
+        --entrypoint promtool "$PROMTOOL_IMAGE" test rules /tests/alerting_rules_test.yml || fail "promtool test rules"
 else
     fail "prometheus chart was not rendered"
 fi

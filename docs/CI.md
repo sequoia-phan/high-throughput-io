@@ -50,7 +50,7 @@ jobs never report a status, so requiring them would block the merge.
 2. `kustomize build` of the app overlay and the Grafana dashboards, checked against Kubernetes schemas with `kubeconform`;
 3. the Argo CD Applications in `monitoring/*/application.yaml`, against the Argo CD CRD schema;
 4. `helm template` of each Argo-managed chart, at the chart version pinned in its `application.yaml`, with our values file, then `kubeconform`;
-5. the rendered `prometheus.yml` with `promtool check config` (syntax only, since the in-cluster token files don't exist in CI);
+5. the rendered `prometheus.yml` with `promtool check config` (syntax only, since the in-cluster token files don't exist in CI), then the alert rules with `promtool check rules` and their unit tests with `promtool test rules`;
 6. every Grafana dashboard: unique `uid`, and every panel's PromQL parsed by `promtool` (Grafana variables such as `$__rate_interval` are replaced first). On failure, the `dashboard:check:<n>` name in the error matches entry `[n]` in the list printed before it (dashboard, panel, query).
 
 Run it locally from the repo root before pushing config changes:

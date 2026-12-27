@@ -1,0 +1,202 @@
+# Unit tests for the alert rules in monitoring/prometheus/values.yaml.
+# scripts/ci/validate-config.sh renders the chart, writes the rules to
+# /etc/config/alerting_rules.yml and runs: promtool test rules <this file>
+rule_files:
+  - /etc/config/alerting_rules.yml
+evaluation_interval: 1m
+
+tests:
+  # The orchestrator stops answering; the Rust engine is fine.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="high-throughput-io", component="orchestrator", instance="10.42.1.42:8080"}'
+        values: '1 1 0 0 0 0'
+      - series: 'up{job="high-throughput-io", component="rust_engine", instance="10.42.1.42:9090"}'
+        values: '1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 3m        # down for 1 minute: still pending
+        alertname: IngestTargetDown
+        exp_alerts: []
+      - eval_time: 5m        # down for 3 minutes
+        alertname: IngestTargetDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: high-throughput-io, component: orchestrator, instance: "10.42.1.42:8080"}
+            exp_annotations:
+              summary: orchestrator is not answering scrapes
+              description: Prometheus could not scrape orchestrator on 10.42.1.42:8080 for 2 minutes.
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#ingesttargetdown
+
+  # Records lost at a shutdown fire at once; refusals (queue_full) never do.
+  - interval: 1m
+    input_series:
+      - series: 'ingest_records_dropped_total{reason="shutdown"}'
+        values: '0 0 0 0 40 40 40'
+      - series: 'ingest_records_dropped_total{reason="queue_full"}'
+        values: '0 500 1000 1500 2000 2500 3000'
+      - series: 'ingest_records_failed_total'
+        values: '0 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: IngestRecordsLost
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: IngestRecordsLost
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: Accepted records were lost
+              description: 40 records accepted from agents in the last 10 minutes were not stored.
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#ingestrecordslost
+
+  # Refused records alert only after 10 minutes of refusing.
+  - interval: 1m
+    input_series:
+      - series: 'ingest_records_dropped_total{reason="queue_full"}'
+        values: '0+100x30'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: IngestRefusingRecords
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: IngestRefusingRecords
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: The ingest queue is full; agents are being slowed down
+              description: The orchestrator has refused records for 10 minutes (1.667/s). Nothing is lost, but agents fall behind.
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#ingestrefusingrecords
+
+  # Disk write failures for more than 2 minutes.
+  - interval: 1m
+    input_series:
+      - series: 'rust_disk_write_failures_total'
+        values: '0 0 5 10 15 20 25 30 35 40'
+      - series: 'rust_disk_flush_failures_total'
+        values: '0x9'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: IngestDiskWriteErrors
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: The Rust engine cannot write to disk
+              description: Disk writes have been failing for 2 minutes. Records are retried, so agents are slowed down instead of losing data.
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#ingestdiskwriteerrors
+
+  # A few failed flushes are normal retries; more than 3 in 10 minutes is not.
+  - interval: 1m
+    input_series:
+      - series: 'ingest_batches_total{result="failure"}'
+        values: '0 1 2 2 2 2 2 2 2 2 3 4 5 6 7'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: IngestFlushesFailing
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: IngestFlushesFailing
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: Batches to the Rust engine keep failing
+              description: 6 batch flushes failed in 10 minutes. They are retried; see ingest_uds_failures_total by op.
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#ingestflushesfailing
+
+  # 30% of CPU periods throttled for more than 10 minutes.
+  - interval: 1m
+    input_series:
+      - series: 'container_cpu_cfs_periods_total{namespace="ingestion", container="ingestion"}'
+        values: '0+600x30'
+      - series: 'container_cpu_cfs_throttled_periods_total{namespace="ingestion", container="ingestion"}'
+        values: '0+180x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: IngestCPUThrottled
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: The ingestion pod is CPU-throttled
+              description: 30% of CPU periods are throttled. This slowed the pipeline in the 2026-12-06 incident.
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#ingestcputhrottled
+
+  # A node stops answering.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="node-exporter-homelab", node="kube-node2", instance="192.168.1.61:9100"}'
+        values: '1 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: NodeDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: node-exporter-homelab, node: kube-node2, instance: "192.168.1.61:9100"}
+            exp_annotations:
+              summary: Node kube-node2 is down
+              description: node exporter on 192.168.1.61:9100 has not answered for 3 minutes.
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#nodedown
+
+  # 5% free fires; 50% free does not.
+  - interval: 1m
+    input_series:
+      - series: 'node_filesystem_avail_bytes{job="node-exporter-homelab", node="kube-node1", mountpoint="/", fstype="ext4"}'
+        values: '5x20'
+      - series: 'node_filesystem_size_bytes{job="node-exporter-homelab", node="kube-node1", mountpoint="/", fstype="ext4"}'
+        values: '100x20'
+      - series: 'node_filesystem_avail_bytes{job="node-exporter-homelab", node="kube-node3", mountpoint="/", fstype="ext4"}'
+        values: '50x20'
+      - series: 'node_filesystem_size_bytes{job="node-exporter-homelab", node="kube-node3", mountpoint="/", fstype="ext4"}'
+        values: '100x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: NodeDiskAlmostFull
+        exp_alerts:
+          - exp_labels: {severity: critical, job: node-exporter-homelab, node: kube-node1, mountpoint: /, fstype: ext4}
+            exp_annotations:
+              summary: Root disk on kube-node1 is almost full
+              description: Only 5% of / is free on kube-node1.
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#nodediskalmostfull
+
+  # Losing 1 GB an hour with 10 GB left: empty in about 10 hours.
+  - interval: 10m
+    input_series:
+      - series: 'node_filesystem_avail_bytes{job="node-exporter-homelab", node="kube-node1", mountpoint="/", fstype="ext4"}'
+        values: '20e9-166.7e6x60'
+    alert_rule_test:
+      - eval_time: 10h
+        alertname: NodeDiskFillsWithin24h
+        exp_alerts:
+          - exp_labels: {severity: warning, job: node-exporter-homelab, node: kube-node1, mountpoint: /, fstype: ext4}
+            exp_annotations:
+              summary: Root disk on kube-node1 will fill within a day
+              description: At the rate of the last 6 hours, / on kube-node1 runs out of space within 24 hours.
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#nodediskfillswithin24h
+
+  # 95% memory used for more than 10 minutes.
+  - interval: 1m
+    input_series:
+      - series: 'node_memory_MemAvailable_bytes{job="node-exporter-homelab", node="kube-node1"}'
+        values: '5x20'
+      - series: 'node_memory_MemTotal_bytes{job="node-exporter-homelab", node="kube-node1"}'
+        values: '100x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: NodeMemoryHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, job: node-exporter-homelab, node: kube-node1}
+            exp_annotations:
+              summary: Memory on kube-node1 is over 90% used
+              description: 95% of memory is in use on kube-node1.
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#nodememoryhigh
+
+  # 5 restarts in 15 minutes.
+  - interval: 1m
+    input_series:
+      - series: 'kube_pod_container_status_restarts_total{namespace="ingestion", pod="high-throughput-io-x", container="ingestion"}'
+        values: '0 1 2 3 4 5 5 5 5 5'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: PodCrashLooping
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: ingestion, pod: high-throughput-io-x, container: ingestion}
+            exp_annotations:
+              summary: ingestion/high-throughput-io-x keeps restarting
+              description: Container ingestion restarted 5 times in 15 minutes.
+              runbook_url: https://github.com/sequoia-phan/high-throughput-io/blob/main/docs/RUNBOOKS.md#podcrashlooping
